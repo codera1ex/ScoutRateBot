@@ -33,6 +33,11 @@ from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 from dotenv import load_dotenv
+
+try:
+    from rapidfuzz import fuzz as _rf_fuzz
+except ImportError:
+    _rf_fuzz = None
 from pyrogram import Client, filters, idle
 from pyrogram.enums import ChatType, MessageEntityType, ParseMode
 from pyrogram.errors import FloodWait, MessageNotModified, RPCError
@@ -58,6 +63,27 @@ logger = logging.getLogger("deal_finder")
 # =============================================================================
 
 MAX_LOOKBACK_HOURS = 12
+
+
+def _env_bool(name: str, default: bool = False) -> bool:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+
+AI_FILTER_ENABLED: bool = _env_bool("AI_FILTER_ENABLED", False)
+AI_API_BASE_URL: str = (os.getenv("AI_API_BASE_URL") or "https://openrouter.ai/api/v1").strip().rstrip("/")
+AI_API_KEY: str = (os.getenv("AI_API_KEY") or "").strip()
+AI_MODEL: str = (os.getenv("AI_MODEL") or "meta-llama/llama-3.1-8b-instruct:free").strip()
+try:
+    AI_TIMEOUT_SECONDS: float = max(1.0, min(15.0, float(os.getenv("AI_TIMEOUT_SECONDS") or "4.0")))
+except ValueError:
+    AI_TIMEOUT_SECONDS = 4.0
+try:
+    AI_MAX_CANDIDATES: int = max(1, min(30, int(os.getenv("AI_MAX_CANDIDATES") or "20")))
+except ValueError:
+    AI_MAX_CANDIDATES = 20
 
 
 def _env_int(
@@ -286,19 +312,38 @@ MODIFIER_WORDS = {
 TOKEN_ALIASES: dict[str, set[str]] = {
     "chatgpt": {"chatgpt", "gpt", "openai"},
     "gpt": {"chatgpt", "gpt", "openai"},
+    "openai": {"chatgpt", "gpt", "openai"},
     "youtube": {"youtube", "yt"},
     "yt": {"youtube", "yt"},
     "netflix": {"netflix", "nf"},
     "nf": {"netflix", "nf"},
-    "spotify": {"spotify", "sp"},
-    "prime": {"prime", "amazon"},
-    "canva": {"canva"},
+    "spotify": {"spotify", "spot", "sp"},
+    "spot": {"spotify", "spot", "sp"},
+    "sp": {"spotify", "spot", "sp"},
+    "prime": {"prime", "amazon", "amzn"},
+    "amazon": {"prime", "amazon", "amzn"},
+    "amzn": {"prime", "amazon", "amzn"},
+    "canva": {"canva", "canvapro"},
+    "capcut": {"capcut", "capcutpro"},
+    "crunchyroll": {"crunchyroll", "crunchy"},
+    "crunchy": {"crunchyroll", "crunchy"},
+    "hotstar": {"hotstar", "jiohotstar", "disney"},
+    "disney": {"disney", "hotstar", "jiohotstar"},
+    "perplexity": {"perplexity", "pplx"},
+    "pplx": {"perplexity", "pplx"},
+    "claude": {"claude", "anthropic"},
     "whatsapp": {"whatsapp", "wapp", "wa"},
+    "wapp": {"whatsapp", "wapp", "wa"},
     "wa": {"whatsapp", "wapp", "wa"},
     "telegram": {"telegram", "tg"},
     "tg": {"telegram", "tg"},
     "instagram": {"instagram", "insta", "ig"},
     "insta": {"instagram", "insta", "ig"},
+    "ig": {"instagram", "insta", "ig"},
+    "premium": {"premium", "prem"},
+    "prem": {"premium", "prem"},
+    "4k": {"4k", "uhd"},
+    "uhd": {"4k", "uhd"},
     "usa": {"usa", "us"},
     "us": {"usa", "us"},
     "1m": {"1m", "1 month", "1month", "one month", "monthly", "30 days", "30d"},
@@ -444,10 +489,13 @@ SUBLINE_PLAN_RE = re.compile(
 SELLER_SAFE_PHRASES_RE = re.compile(
     r"(?:"
     r"\b(?:jisko\s+chah?i?ye|jise\s+chah?i?ye|agar\s+chah?i?ye|kisi\s+ko\s+chah?i?ye|"
+    r"chah?i?y?e\s+(?:to|toh|ho\s+to)\s+(?:dm|pm|inbox|msg|contact)|"
+    r"len[aei]\s+(?:ho\s+)?(?:to|toh)\s+(?:dm|pm|inbox|msg|contact)|"
+    r"buy\s+karna\s+(?:ho\s+)?(?:to|toh)\s+(?:dm|pm|inbox)|"
     r"if\s+(?:you|u)\s+(?:need|want)|no\s+(?:\w+\s+)?needed|not\s+needed|"
-    r"dm\s+(?:to|for)\s+(?:buy|order|purchase)|inbox\s+(?:to|for)\s+buy|"
+    r"(?:dm|pm|inbox)\s+(?:me\s+)?(?:to|for)\s+(?:buy|order|purchase|price|rate|details|deals?)|"
     r"need\s+(?:bulk\s+)?buyers?|looking\s+for\s+(?:bulk\s+)?buyers?)\b"
-    r"|जिसको\s+चाहिए|जिसे\s+चाहिए|किसी\s+को\s+चाहिए|अगर\s+चाहिए"
+    r"|जिसको\s+चाहिए|जिसे\s+चाहिए|किसी\s+को\s+चाहिए|अगर\s+चाहिए|चाहिए\s+तो\s*(?:dm|pm|मैसेज)"
     r")",
     re.IGNORECASE,
 )
@@ -469,9 +517,9 @@ HARD_WTB_RE = re.compile(
 HARD_WTS_RE = re.compile(
     r"(?:"
     r"\b(?:wts|selling|for\s+sale|on\s+sale|in\s+stock|stock\s+available|available\s+in\s+stock|"
-    r"instant\s+delivery|on\s+your\s+mail|own\s+mail|private\s+account|replacement\s+warranty|"
-    r"full\s+warranty|price\s+list|rate\s+list|dm\s+(?:to|for)\s+(?:buy|order|price|rate)|"
-    r"pm\s+(?:to|for)\s+(?:buy|order|price)|order\s+now|buy\s+now)\b"
+    r"instant\s+delivery|price\s+list|rate\s+list|"
+    r"(?:dm|pm|inbox)\s+(?:me\s+)?(?:to|for)\s+(?:buy|order|purchase|price|rate)|"
+    r"order\s+now|buy\s+now)\b"
     r"|(?:उपलब्ध\s+है|स्टॉक\s+में|खरीदने\s+के\s+लिए\s+dm|बेच\s+रहा)"
     r")",
     re.IGNORECASE,
@@ -498,8 +546,7 @@ BUYER_PATTERNS = [
     ),
     re.compile(
         r"\b(?:my\s+budget|budget\s*(?:is|:|-)?\s*(?:₹|rs|\$|€|£|\d)|"
-        r"dm\s+(?:me\s+)?(?:with\s+)?(?:your\s+)?(?:price|rate|offer)|"
-        r"pm\s+me\b|"
+        r"(?:dm|pm)\s+(?:me\s+)?(?:with\s+)?(?:your\s+)?(?:price|rate|offer|budget)|"
         r"kitne\s+ka\s+(?:hai|milega|padega)|kya\s+(?:rate|price)\s+hai|"
         r"(?:rate|price)\s+kya\s+hai|(?:rate|price)\s+batao)\b",
         re.IGNORECASE,
@@ -509,71 +556,120 @@ BUYER_PATTERNS = [
     re.compile(r"\b(?:mujhe|mjhe|merko|mereko|mujhko)\b", re.IGNORECASE),
 ]
 
-SELLER_PATTERNS = [
-    HARD_WTS_RE,
+SOFT_SELLER_PATTERNS = [
     re.compile(
         r"\b(?:available(?!\s*\?)|avail\b(?!\s*\?)|restocked|fresh\s+stock|bulk\s+available|"
-        r"warranty|trusted\s+seller|vouches?|proofs?|escrow\s+accepted|mm\s+accepted|"
-        r"upi\s*/?\s*crypto|payment\s+methods?|cheapest|lowest\s+price|best\s+rate|"
-        r"dm\s+fast|inbox\s+to\s+buy|grab\s+now|limited\s+stock|slot\s+available|"
-        r"shared\s+account|private\s+slot|upgrade\s+available|activation\s+available)\b",
+        r"warranty|replacement\s+warranty|full\s+warranty|on\s+your\s+mail|own\s+mail|"
+        r"private\s+account|shared\s+account|private\s+slot|trusted\s+seller|vouches?|proofs?|"
+        r"escrow\s+accepted|mm\s+accepted|upi\s*/?\s*crypto|payment\s+methods?|"
+        r"cheapest|lowest\s+price|best\s+rate|dm\s+fast|inbox\s+to\s+buy|grab\s+now|"
+        r"limited\s+stock|slot\s+available|upgrade\s+available|activation\s+available)\b",
         re.IGNORECASE,
     ),
 ]
 
+SELLER_PATTERNS = [HARD_WTS_RE, *SOFT_SELLER_PATTERNS]
+
 CASUAL_QUESTION_RE = re.compile(
     r"(?:"
-    r"\b(?:not\s+working|kaam\s+nahi|kam\s+nahi|down\s+hai|ban\s+ho\s+gaya|banned|"
+    r"\b(?:not\s+working|kaam\s+nahi|kam\s+nahi|down\s+hai|ban\s+ho\s+gaya|"
+    r"(?<!no\s)(?<!non-)(?<!anti-)banned|"
     r"kaisa\s+hai|kaise\s+(?:use|karu|kare|le)|kyu\s+nahi|error\s+aa\s+raha|"
     r"issue\s+aa\s+raha|problem\s+hai|help\s+me|pls\s+help|anyone\s+help|"
-    r"scam\s+hai|scammer|fake\s+hai)\b"
+    r"scam\s+hai|scam\s+(?:kar|ho)\s+gaya|scammed|scammer|fake\s+hai)\b"
     r"|(?:काम\s+नहीं|कैसे\s+करें|डाउन\s+है|बैन\s+हो\s+गया)"
     r")",
     re.IGNORECASE,
 )
 
+PAST_TENSE_CHATTER_RE = re.compile(
+    r"\b(?:"
+    r"(?:maine|mene|main|humne)\b.{0,45}\b(?:liya|khareeda|kharida|buy\s+kiya|paid|diya)\s*(?:tha|hai)?|"
+    r"(?:liya|khareeda|kharida|mila)\s+tha|"
+    r"(?:i|we)\s+(?:bought|paid|lost|got\s+scammed)\b|"
+    r"got\s+scammed|scam\s+(?:kar|kr)\s+gaya|paise\s+(?:le\s+kar|lekar)\s+bhag"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def _count_priced_lines(text: str) -> int:
+    count = 0
+    for line in text.splitlines():
+        s = line.strip()
+        if len(s) >= 4 and extract_price(s)[0] is not None:
+            count += 1
+            if count >= 3:
+                return count
+    return count
+
+
+def score_offer(text: str, has_item_price: bool) -> int:
+    """
+    Weighted seller vs buyer/banter scoring:
+      - Hard WTB: -100 (instant reject)
+      - Soft buyer cues: -45 each
+      - Casual complaint / scam / past-tense chatter: -50 to -55
+      - Hard WTS: +50 | Item price: +40 | Multi-line catalog (3+ priced lines): +40 | Soft seller cue: +20
+    """
+    has_explicit_wts = bool(re.search(r"\bwts\b", text, re.IGNORECASE))
+    cleaned = SELLER_SAFE_PHRASES_RE.sub(" ", text)
+
+    if HARD_WTB_RE.search(cleaned) and not has_explicit_wts:
+        return -100
+
+    score = 0
+    buyer_hits = sum(1 for pat in BUYER_PATTERNS if pat.search(cleaned))
+    score -= buyer_hits * 45
+
+    has_hard_wts = bool(HARD_WTS_RE.search(text))
+    has_soft_seller = any(pat.search(text) for pat in SOFT_SELLER_PATTERNS)
+    is_rate_list = _count_priced_lines(text) >= 3
+
+    if CASUAL_QUESTION_RE.search(text) and not (has_hard_wts and is_rate_list):
+        score -= 50
+
+    if PAST_TENSE_CHATTER_RE.search(cleaned) and not (has_hard_wts and is_rate_list):
+        score -= 55
+
+    stripped = text.strip()
+    if stripped.endswith("?") and len(stripped) < 140 and not has_hard_wts:
+        score -= 35
+
+    if has_hard_wts:
+        score += 50
+    if has_item_price:
+        score += 40
+    if is_rate_list:
+        score += 40
+    if has_soft_seller:
+        score += 20
+
+    return score
+
 
 def is_buyer_message(text: str) -> bool:
-    """Returns True if the message is a buyer / WTB request so it is automatically skipped."""
+    """Fast buyer / WTB rejection before heavy extraction."""
     has_explicit_wts = bool(re.search(r"\bwts\b", text, re.IGNORECASE))
-    has_hard_wtb = bool(HARD_WTB_RE.search(text))
-
-    if has_hard_wtb and not has_explicit_wts:
-        return True
-
     cleaned = SELLER_SAFE_PHRASES_RE.sub(" ", text)
+
+    if HARD_WTB_RE.search(cleaned) and not has_explicit_wts:
+        return True
 
     buyer_hits = sum(1 for pat in BUYER_PATTERNS if pat.search(cleaned))
     if buyer_hits == 0:
         return False
 
     has_hard_wts = bool(HARD_WTS_RE.search(text))
-    seller_hits = sum(1 for pat in SELLER_PATTERNS if pat.search(text))
-
-    if has_hard_wts and seller_hits > buyer_hits:
+    if has_hard_wts and buyer_hits == 1 and _count_priced_lines(text) >= 2:
         return False
 
-    return buyer_hits >= seller_hits
+    return score_offer(text, has_item_price=False) < 0
 
 
 def has_seller_offer_signal(text: str, has_item_price: bool) -> bool:
-    """
-    Ensures normal group banter/questions without any price or seller intent
-    are NEVER shown as deals.
-    """
-    if CASUAL_QUESTION_RE.search(text) and not HARD_WTS_RE.search(text):
-        return False
-
-    if has_item_price:
-        return True
-
-    # Without an explicit price on the item, require a genuine seller signal
-    # and reject short pure-question messages ending with '?'
-    stripped = text.strip()
-    if stripped.endswith("?") and len(stripped) < 120 and not HARD_WTS_RE.search(stripped):
-        return False
-
-    return any(pat.search(text) for pat in SELLER_PATTERNS)
+    """Requires positive weighted seller score; blocks casual banter & past-tense price chatter."""
+    return score_offer(text, has_item_price=has_item_price) >= 20
 
 
 def parse_user_query(raw_query: str) -> tuple[str, list[str]]:
@@ -593,7 +689,6 @@ def parse_user_query(raw_query: str) -> tuple[str, list[str]]:
         meaningful = [t for t in tokens if len(t) > 1]
 
     if not meaningful:
-        # Fallback for non-ASCII / Unicode-only words (e.g. Hindi keywords)
         unicode_words = [w for w in re.findall(r"\w+", cleaned) if len(w) >= 2]
         if not unicode_words:
             return "", []
@@ -619,12 +714,24 @@ def parse_user_query(raw_query: str) -> tuple[str, list[str]]:
 def _token_in_text(lower_text: str, token: str) -> bool:
     variants = TOKEN_ALIASES.get(token, {token})
     for v in variants:
-        if len(v) <= 2:
+        if len(v) <= 4 or " " in v:
             if re.search(rf"(?<![a-z0-9]){re.escape(v)}(?![a-z0-9])", lower_text):
                 return True
         else:
             if v in lower_text:
                 return True
+
+    # Word-level fuzzy typo fallback for 5+ char product tokens (e.g. netflx, chatgtp, spotfy)
+    if _rf_fuzz is not None and not token.isdigit() and not re.fullmatch(r"\d+[mywd]", token):
+        long_variants = [v for v in variants if len(v) >= 5 and " " not in v]
+        if long_variants:
+            words = TOKEN_RE.findall(lower_text)
+            for v in long_variants:
+                v_len = len(v)
+                for w in words:
+                    if len(w) >= 4 and abs(len(w) - v_len) <= 2:
+                        if _rf_fuzz.ratio(v, w) >= 85.0:
+                            return True
     return False
 
 
@@ -828,10 +935,8 @@ def extract_matching_service(
 ) -> Optional[tuple[str, Optional[str], Optional[float], int]]:
     """
     Filters multi-service seller posts to extract ONLY the item(s) the user searched for,
-    along with that specific item's price (so prices from other services in the same post
-    never leak into the result or break Low->High sorting).
-
-    Returns (filtered_snippet, price_text, price_value, relevance_score) or None if no real match.
+    along with that specific item's price. Verifies modifier tokens (e.g. usa, 4k, pro)
+    against the matched segment + its immediate heading/subline context (never unrelated lines).
     """
     if not match_tokens:
         return None
@@ -851,12 +956,6 @@ def extract_matching_service(
     primary_token = specific_core[0] if specific_core else (core_tokens[0] if core_tokens else match_tokens[0])
     duration_tokens = [t for t in match_tokens if re.fullmatch(r"\d+[mywd]", t)]
 
-    full_lower = text.lower()
-    # Every modifier token (e.g. "usa") must appear somewhere in the post
-    if modifier_core and not all(_token_in_text(full_lower, mt) for mt in modifier_core):
-        return None
-
-    # Every specific product token (e.g. "whatsapp") must appear in the matched segment
     required_seg_tokens = specific_core if specific_core else [primary_token]
     matched_indices = [
         idx for idx, seg in enumerate(segments)
@@ -869,17 +968,25 @@ def extract_matching_service(
 
     for idx in matched_indices:
         seg = segments[idx]
+        # Immediate heading context (only if previous line is an unpriced heading)
+        heading_ctx = ""
+        if idx > 0 and extract_price(segments[idx - 1])[0] is None and len(segments[idx - 1]) <= 70:
+            heading_ctx = segments[idx - 1]
+
         p_disp, p_val = extract_price(seg)
 
         if p_disp is not None and p_val is not None:
+            local_ctx = f"{heading_ctx} {seg}".lower()
+            if modifier_core and not all(_token_in_text(local_ctx, mt) for mt in modifier_core):
+                continue
             clean_item = _clean_line_text(seg)
-            rel = compute_relevance(clean_item, match_tokens)
+            rel = compute_relevance(local_ctx, match_tokens)
             candidates.append((rel, p_val, clean_item, p_disp, p_val))
             continue
 
         # No price on this line: check following continuation/plan sub-lines under this heading
-        sublines: list[tuple[int, float, str, str, float]] = []
-        for look_idx in range(idx + 1, min(len(segments), idx + 5)):
+        sublines: list[tuple[int, int, float, str, str, float]] = []
+        for look_idx in range(idx + 1, min(len(segments), idx + 6)):
             nxt = segments[look_idx]
             nxt_lower = nxt.lower()
             if _token_in_text(nxt_lower, primary_token) and extract_price(nxt)[0] is None:
@@ -887,22 +994,29 @@ def extract_matching_service(
             if _is_continuation_subline(nxt):
                 sp_disp, sp_val = extract_price(nxt)
                 if sp_disp is not None and sp_val is not None:
+                    local_ctx = f"{heading_ctx} {seg} {nxt}".lower()
+                    if modifier_core and not all(_token_in_text(local_ctx, mt) for mt in modifier_core):
+                        continue
+                    mod_hit = sum(1 for mt in modifier_core if _token_in_text(nxt_lower, mt))
                     dur_hit = sum(1 for dt in duration_tokens if _token_in_text(nxt_lower, dt))
-                    sublines.append((dur_hit, sp_val, _clean_line_text(nxt), sp_disp, sp_val))
+                    sublines.append((mod_hit, dur_hit, sp_val, _clean_line_text(nxt), sp_disp, sp_val))
             else:
                 if extract_price(nxt)[0] is None and SUBLINE_PLAN_RE.search(nxt) and len(nxt) <= 45:
                     continue
                 break
 
         if sublines:
-            sublines.sort(key=lambda item: (-item[0], item[1]))
-            _, _, best_sub, sp_disp, sp_val = sublines[0]
+            sublines.sort(key=lambda item: (-item[0], -item[1], item[2]))
+            _, _, _, best_sub, sp_disp, sp_val = sublines[0]
             combined = f"{_clean_line_text(seg)} — {best_sub}"
-            rel = compute_relevance(combined, match_tokens)
+            rel = compute_relevance(f"{heading_ctx} {combined}".lower(), match_tokens)
             candidates.append((rel, sp_val, combined, sp_disp, sp_val))
         else:
+            local_ctx = f"{heading_ctx} {seg}".lower()
+            if modifier_core and not all(_token_in_text(local_ctx, mt) for mt in modifier_core):
+                continue
             clean_item = _clean_line_text(seg)
-            rel = compute_relevance(clean_item, match_tokens)
+            rel = compute_relevance(local_ctx, match_tokens)
             candidates.append((rel, float("inf"), clean_item, None, None))
 
     if not candidates:
@@ -921,10 +1035,15 @@ def _text_fingerprint(text: str) -> str:
 
 def deduplicate_and_rank(listings: list[Listing]) -> list[Listing]:
     """
-    Keeps only 1 newest post per seller/username/copy-pasted offer,
-    then automatically sorts strictly Low-to-High by normalized price (unpriced at bottom).
+    Keeps 1 best post per seller/username/copy-pasted offer (preferring the newest PRICED
+    offer over newer unpriced bumps), then sorts strictly Low-to-High by normalized price.
     """
-    listings.sort(key=lambda item: item.posted_at, reverse=True)
+    listings.sort(
+        key=lambda item: (
+            0 if item.price_value is not None else 1,
+            -item.posted_at.timestamp(),
+        )
+    )
 
     seen_sellers: set[int] = set()
     seen_usernames: set[str] = set()
@@ -957,6 +1076,83 @@ def deduplicate_and_rank(listings: list[Listing]) -> list[Listing]:
         )
     )
     return unique
+
+
+def _call_ai_judge_sync(query: str, items_payload: list[dict]) -> Optional[set[int]]:
+    url = f"{AI_API_BASE_URL}/chat/completions"
+    system_prompt = (
+        "You are a strict marketplace deal filter. Given a user search query and candidate Telegram posts, "
+        "return ONLY valid JSON: {\"keep_ids\": [list of integer ids]}. "
+        "Keep ONLY genuine seller offers selling the requested item. "
+        "Reject buyers (WTB/need/want/asking price), scam reports, past-tense chatter, or unrelated products."
+    )
+    user_payload = json.dumps({"query": query, "candidates": items_payload}, ensure_ascii=False)
+    body = json.dumps(
+        {
+            "model": AI_MODEL,
+            "temperature": 0,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_payload},
+            ],
+        }
+    ).encode("utf-8")
+
+    req = urllib.request.Request(
+        url,
+        data=body,
+        headers={
+            "Authorization": f"Bearer {AI_API_KEY}",
+            "Content-Type": "application/json",
+            "User-Agent": "ScoutRateBot/1.0",
+        },
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=AI_TIMEOUT_SECONDS) as resp:
+        raw = resp.read().decode("utf-8", errors="replace")
+
+    data = json.loads(raw)
+    content = (data.get("choices") or [{}])[0].get("message", {}).get("content", "")
+    match = re.search(r"\{.*\}", content, re.DOTALL)
+    if not match:
+        return None
+    parsed = json.loads(match.group(0))
+    keep_ids = parsed.get("keep_ids")
+    if not isinstance(keep_ids, list):
+        return None
+    return {int(x) for x in keep_ids if isinstance(x, int) or (isinstance(x, str) and x.isdigit())}
+
+
+async def _ai_judge_listings(query: str, listings: list[Listing]) -> list[Listing]:
+    if not (AI_FILTER_ENABLED and AI_API_KEY and listings):
+        return listings
+
+    head = listings[:AI_MAX_CANDIDATES]
+    tail = listings[AI_MAX_CANDIDATES:]
+    payload = [
+        {
+            "id": i,
+            "snippet": item.snippet,
+            "price": item.price_text or "unpriced",
+            "context": item.raw_text[:260],
+        }
+        for i, item in enumerate(head)
+    ]
+
+    try:
+        keep_ids = await asyncio.wait_for(
+            asyncio.to_thread(_call_ai_judge_sync, query, payload),
+            timeout=AI_TIMEOUT_SECONDS + 0.5,
+        )
+    except Exception as exc:
+        logger.warning("AI judge skipped (fallback to local filter): %s", exc)
+        return listings
+
+    if keep_ids is None:
+        logger.warning("AI judge returned unparseable JSON; using local filter results.")
+        return listings
+
+    return [item for i, item in enumerate(head) if i in keep_ids] + tail
 
 
 # =============================================================================
@@ -1070,7 +1266,10 @@ class WorkerPool:
             elif isinstance(batch, Exception):
                 logger.warning("Worker search error: %s", batch)
 
-        return tg_query, deduplicate_and_rank(collected)
+        ranked = deduplicate_and_rank(collected)
+        if AI_FILTER_ENABLED and AI_API_KEY and ranked:
+            ranked = await _ai_judge_listings(raw_query, ranked)
+        return tg_query, ranked
 
     async def _search_worker(
         self,
