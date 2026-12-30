@@ -63,6 +63,10 @@ logger = logging.getLogger("deal_finder")
 # =============================================================================
 
 MAX_LOOKBACK_HOURS = 12
+try:
+    GROUP_SYNC_INTERVAL_SECONDS: int = max(60, int(os.getenv("GROUP_SYNC_INTERVAL_SECONDS") or "600"))
+except ValueError:
+    GROUP_SYNC_INTERVAL_SECONDS = 600
 
 
 def _env_bool(name: str, default: bool = False) -> bool:
@@ -1167,6 +1171,7 @@ class WorkerPool:
         self._clients: list[Client] = []
         self._assigned_chats: dict[int, list[tuple[int, str]]] = {}
         self._sync_lock = asyncio.Lock()
+        self._sync_task: Optional[asyncio.Task] = None
 
     @property
     def active_sessions(self) -> int:
@@ -1198,8 +1203,28 @@ class WorkerPool:
             raise RuntimeError("No worker sessions could be started. Check SESSION_STRINGS.")
 
         await self.sync_groups()
+        if self._sync_task is None or self._sync_task.done():
+            self._sync_task = asyncio.create_task(self._auto_sync_loop())
+
+    async def _auto_sync_loop(self) -> None:
+        while True:
+            try:
+                await asyncio.sleep(GROUP_SYNC_INTERVAL_SECONDS)
+                if self._clients:
+                    await self.sync_groups()
+            except asyncio.CancelledError:
+                break
+            except Exception as exc:
+                logger.warning("Background group auto-sync failed: %s", exc)
 
     async def stop(self) -> None:
+        if self._sync_task and not self._sync_task.done():
+            self._sync_task.cancel()
+            try:
+                await self._sync_task
+            except asyncio.CancelledError:
+                pass
+        self._sync_task = None
         for client in self._clients:
             try:
                 await client.stop()
