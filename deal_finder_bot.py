@@ -20,6 +20,8 @@ Run:
 """
 
 import asyncio
+import traceback
+from pyrogram.enums import ParseMode as _AlertParseMode
 import json
 import urllib.request
 import urllib.error
@@ -110,6 +112,23 @@ try:
     DB_PRUNE_INTERVAL_SECONDS: int = max(60, int(os.getenv("DB_PRUNE_INTERVAL_SECONDS") or "900"))
 except ValueError:
     DB_PRUNE_INTERVAL_SECONDS = 900
+
+AI_BACKUP_MODELS: list[str] = [
+    m.strip()
+    for m in (os.getenv("AI_BACKUP_MODELS") or "openai/gpt-oss-20b,qwen/qwen3.8-27b").split(",")
+    if m.strip()
+]
+AI_BACKUP_API_BASE_URL: str = (os.getenv("AI_BACKUP_API_BASE_URL") or "").strip().rstrip("/")
+AI_BACKUP_API_KEY: str = (os.getenv("AI_BACKUP_API_KEY") or "").strip()
+AI_BACKUP_API_MODEL: str = (os.getenv("AI_BACKUP_API_MODEL") or "").strip()
+try:
+    OWNER_ALERT_COOLDOWN_SECONDS: int = max(30, int(os.getenv("OWNER_ALERT_COOLDOWN_SECONDS") or "300"))
+except ValueError:
+    OWNER_ALERT_COOLDOWN_SECONDS = 300
+try:
+    AI_LOW_QUOTA_PCT: int = max(1, min(50, int(os.getenv("AI_LOW_QUOTA_PCT") or "10")))
+except ValueError:
+    AI_LOW_QUOTA_PCT = 10
 
 
 def _env_int(
@@ -1104,8 +1123,467 @@ def deduplicate_and_rank(listings: list[Listing]) -> list[Listing]:
     return unique
 
 
-def _call_ai_judge_sync(query: str, items_payload: list[dict]) -> Optional[set[int]]:
-    url = f"{AI_API_BASE_URL}/chat/completions"
+def _get_owner_alert_ids() -> list[int]:
+    explicit = _parse_admin_ids(os.getenv("OWNER_ID") or "")
+    return explicit if explicit else list(ADMIN_IDS)
+
+
+def _parse_duration_seconds(raw: Optional[str], default: float = 60.0) -> float:
+    if not raw:
+        return default
+    text = str(raw).strip().lower()
+    try:
+        return max(1.0, float(text))
+    except ValueError:
+        pass
+    total = 0.0
+    matched = False
+    for val, unit in re.findall(r"(\d+(?:\.\d+)?)\s*(ms|s|m|h|d)", text):
+        matched = True
+        num = float(val)
+        if unit == "ms":
+            total += num / 1000.0
+        elif unit == "s":
+            total += num
+        elif unit == "m":
+            total += num * 60.0
+        elif unit == "h":
+            total += num * 3600.0
+        elif unit == "d":
+            total += num * 86400.0
+    return max(1.0, total) if matched else default
+
+
+class OwnerAlertManager:
+    """Sends rate-limited, loop-safe error and AI quota alerts to Owner/Admin DMs."""
+
+    def __init__(self) -> None:
+        self._bot: Optional[Client] = None
+        self._loop: Optional[asyncio.AbstractEventLoop] = None
+        self._lock = threading.Lock()
+        self._last_sent: dict[str, float] = {}
+        self._active = False
+
+    def attach(self, bot: Client, loop: asyncio.AbstractEventLoop) -> None:
+        self._bot = bot
+        self._loop = loop
+        self._active = True
+
+    def detach(self) -> None:
+        self._active = False
+        self._bot = None
+        self._loop = None
+
+    def _should_send(self, key: str, cooldown: int) -> bool:
+        now = time.monotonic()
+        with self._lock:
+            last = self._last_sent.get(key, 0.0)
+            if cooldown > 0 and (now - last) < cooldown:
+                return False
+            self._last_sent[key] = now
+            if len(self._last_sent) > 200:
+                cutoff = now - 3600
+                self._last_sent = {k: v for k, v in self._last_sent.items() if v >= cutoff}
+            return True
+
+    def notify(
+        self,
+        key: str,
+        title: str,
+        body: str,
+        *,
+        cooldown_seconds: Optional[int] = None,
+    ) -> bool:
+        if not self._active or self._bot is None or self._loop is None:
+            return False
+        recipients = _get_owner_alert_ids()
+        if not recipients:
+            return False
+        cd = OWNER_ALERT_COOLDOWN_SECONDS if cooldown_seconds is None else cooldown_seconds
+        if not self._should_send(key, cd):
+            return False
+
+        ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+        safe_title = html.escape(title)
+        safe_body = html.escape(body.strip()[:3200])
+        msg_text = f"🚨 <b>{safe_title}</b>\n🕒 <code>{ts}</code>\n\n<pre>{safe_body}</pre>"
+
+        try:
+            running_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            running_loop = None
+
+        if running_loop is self._loop:
+            self._loop.create_task(self._deliver(recipients, msg_text))
+        else:
+            try:
+                self._loop.call_soon_threadsafe(
+                    self._loop.create_task, self._deliver(recipients, msg_text)
+                )
+            except RuntimeError:
+                return False
+        return True
+
+    async def send_direct(self, title: str, body: str) -> None:
+        if self._bot is None:
+            return
+        recipients = _get_owner_alert_ids()
+        if not recipients:
+            return
+        ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+        msg_text = (
+            f"🚨 <b>{html.escape(title)}</b>\n"
+            f"🕒 <code>{ts}</code>\n\n"
+            f"<pre>{html.escape(body.strip()[:3200])}</pre>"
+        )
+        await self._deliver(recipients, msg_text)
+
+    async def _deliver(self, recipients: list[int], html_text: str) -> None:
+        bot = self._bot
+        if bot is None:
+            return
+        for uid in recipients:
+            try:
+                await bot.send_message(
+                    uid,
+                    html_text,
+                    parse_mode=_AlertParseMode.HTML,
+                    disable_web_page_preview=True,
+                )
+            except Exception as exc:
+                # Never call logger.error here to prevent recursive alert loops
+                print(f"[OwnerAlertManager] Failed sending DM to {uid}: {exc}", flush=True)
+
+
+class OwnerErrorLogHandler(logging.Handler):
+    """Forwards ERROR/CRITICAL logger records to OwnerAlertManager."""
+
+    def __init__(self, manager: OwnerAlertManager) -> None:
+        super().__init__(level=logging.ERROR)
+        self._manager = manager
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            if getattr(record, "_skip_owner_alert", False):
+                return
+            msg = record.getMessage()
+            details = f"[{record.levelname}] {record.name}:{record.lineno}\n{msg}"
+            if record.exc_info:
+                tb = "".join(traceback.format_exception(*record.exc_info))
+                details = f"{details}\n\n{tb}"
+            sig = f"log:{record.name}:{record.lineno}:{msg[:80]}"
+            self._manager.notify(
+                sig,
+                f"ScoutRateBot {record.levelname}",
+                details,
+            )
+        except Exception:
+            pass
+
+
+class AIJudgeMonitor:
+    """
+    Tracks live Groq/OpenAI rate-limit headers, handles automatic multi-model/key failover,
+    notifies Owner on low quota or 429 exhaustion, and guarantees zero user-facing errors.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._targets: list[dict] = []
+        self._stats: dict[str, dict] = {}
+        self.total_calls = 0
+        self.total_success = 0
+        self.total_failovers = 0
+        self.total_local_fallbacks = 0
+        self.total_tokens_used = 0
+        self.last_active_model: str = AI_MODEL
+        self.last_latency_ms: int = 0
+        self.last_call_at: Optional[float] = None
+        self.reload_targets()
+
+    def reload_targets(self) -> None:
+        targets: list[dict] = []
+        seen: set[tuple[str, str, str]] = set()
+
+        def _add(role: str, base_url: str, api_key: str, model: str) -> None:
+            if not (base_url and api_key and model):
+                return
+            sig = (base_url.rstrip("/"), api_key, model)
+            if sig in seen:
+                return
+            seen.add(sig)
+            tid = f"{role}:{model}"
+            targets.append(
+                {
+                    "id": tid,
+                    "role": role,
+                    "base_url": base_url.rstrip("/"),
+                    "api_key": api_key,
+                    "model": model,
+                }
+            )
+            if tid not in self._stats:
+                self._stats[tid] = {
+                    "model": model,
+                    "role": role,
+                    "calls": 0,
+                    "errors": 0,
+                    "rate_limits": 0,
+                    "cooldown_until": 0.0,
+                    "last_status": "ready",
+                    "last_error": "",
+                    "req_limit": None,
+                    "req_remaining": None,
+                    "req_reset": None,
+                    "tok_limit": None,
+                    "tok_remaining": None,
+                    "tok_reset": None,
+                    "updated_at": None,
+                }
+
+        _add("primary", AI_API_BASE_URL, AI_API_KEY, AI_MODEL)
+        for idx, bm in enumerate(AI_BACKUP_MODELS, start=1):
+            _add(f"backup_{idx}", AI_API_BASE_URL, AI_API_KEY, bm)
+        if AI_BACKUP_API_KEY:
+            _add(
+                "backup_key",
+                AI_BACKUP_API_BASE_URL or AI_API_BASE_URL,
+                AI_BACKUP_API_KEY,
+                AI_BACKUP_API_MODEL or AI_MODEL,
+            )
+
+        with self._lock:
+            self._targets = targets
+
+    def get_targets(self) -> list[dict]:
+        with self._lock:
+            return list(self._targets)
+
+    def is_on_cooldown(self, tid: str) -> tuple[bool, int]:
+        now = time.time()
+        with self._lock:
+            st = self._stats.get(tid)
+            if not st:
+                return False, 0
+            rem = int(st["cooldown_until"] - now)
+            return (rem > 0, max(0, rem))
+
+    def record_success(
+        self,
+        target: dict,
+        headers: dict[str, str],
+        usage: dict,
+        latency_ms: int,
+        used_backup: bool,
+    ) -> Optional[str]:
+        tid = target["id"]
+        low_warning: Optional[str] = None
+        with self._lock:
+            self.total_calls += 1
+            self.total_success += 1
+            if used_backup:
+                self.total_failovers += 1
+            self.last_active_model = target["model"]
+            self.last_latency_ms = latency_ms
+            self.last_call_at = time.time()
+            self.total_tokens_used += int(usage.get("total_tokens") or 0)
+
+            st = self._stats[tid]
+            st["calls"] += 1
+            st["last_status"] = "ok"
+            st["last_error"] = ""
+            st["cooldown_until"] = 0.0
+            st["updated_at"] = time.time()
+
+            def _int_hdr(name: str) -> Optional[int]:
+                val = headers.get(name)
+                if val is None:
+                    return None
+                try:
+                    return int(float(str(val).strip()))
+                except ValueError:
+                    return None
+
+            rl_req_lim = _int_hdr("x-ratelimit-limit-requests")
+            rl_req_rem = _int_hdr("x-ratelimit-remaining-requests")
+            rl_tok_lim = _int_hdr("x-ratelimit-limit-tokens")
+            rl_tok_rem = _int_hdr("x-ratelimit-remaining-tokens")
+
+            if rl_req_lim is not None:
+                st["req_limit"] = rl_req_lim
+            if rl_req_rem is not None:
+                st["req_remaining"] = rl_req_rem
+            if headers.get("x-ratelimit-reset-requests"):
+                st["req_reset"] = headers.get("x-ratelimit-reset-requests")
+            if rl_tok_lim is not None:
+                st["tok_limit"] = rl_tok_lim
+            if rl_tok_rem is not None:
+                st["tok_remaining"] = rl_tok_rem
+            if headers.get("x-ratelimit-reset-tokens"):
+                st["tok_reset"] = headers.get("x-ratelimit-reset-tokens")
+
+            # Check low quota threshold for primary model
+            if target["role"] == "primary":
+                if (
+                    st["req_limit"]
+                    and st["req_remaining"] is not None
+                    and st["req_limit"] > 0
+                    and (st["req_remaining"] * 100 / st["req_limit"]) <= AI_LOW_QUOTA_PCT
+                ):
+                    low_warning = (
+                        f"Primary AI model ({target['model']}) requests quota low:\n"
+                        f"Remaining: {st['req_remaining']} / {st['req_limit']} "
+                        f"(Reset: {st['req_reset'] or 'unknown'})\n"
+                        f"Auto-backup chain is ready."
+                    )
+                elif (
+                    st["tok_limit"]
+                    and st["tok_remaining"] is not None
+                    and st["tok_limit"] > 0
+                    and (st["tok_remaining"] * 100 / st["tok_limit"]) <= AI_LOW_QUOTA_PCT
+                ):
+                    low_warning = (
+                        f"Primary AI model ({target['model']}) token quota low:\n"
+                        f"Remaining: {st['tok_remaining']} / {st['tok_limit']} "
+                        f"(Reset: {st['tok_reset'] or 'unknown'})\n"
+                        f"Auto-backup chain is ready."
+                    )
+        return low_warning
+
+    def record_failure(
+        self,
+        target: dict,
+        *,
+        status_code: Optional[int],
+        headers: dict[str, str],
+        error_text: str,
+    ) -> tuple[bool, int]:
+        tid = target["id"]
+        is_rate_limit = status_code == 429 or "rate_limit" in error_text.lower()
+
+        cooldown = 60
+        if is_rate_limit:
+            retry_raw = (
+                headers.get("retry-after")
+                or headers.get("x-ratelimit-reset-tokens")
+                or headers.get("x-ratelimit-reset-requests")
+            )
+            if retry_raw:
+                cooldown = int(min(3600, max(15, _parse_duration_seconds(retry_raw, 60.0))))
+            else:
+                m = re.search(r"try again in\s+([0-9a-zA-Z.]+)", error_text, re.IGNORECASE)
+                if m:
+                    cooldown = int(min(3600, max(15, _parse_duration_seconds(m.group(1), 60.0))))
+                elif "per day" in error_text.lower() or "tpd" in error_text.lower():
+                    cooldown = 600
+                else:
+                    cooldown = 60
+        elif status_code in (401, 403, 404):
+            cooldown = 600
+        else:
+            cooldown = 45
+
+        with self._lock:
+            self.total_calls += 1
+            st = self._stats[tid]
+            st["errors"] += 1
+            if is_rate_limit:
+                st["rate_limits"] += 1
+                st["last_status"] = "429_limited"
+            else:
+                st["last_status"] = f"err_{status_code or 'net'}"
+            st["last_error"] = error_text[:180]
+            st["cooldown_until"] = time.time() + cooldown
+            st["updated_at"] = time.time()
+
+            if headers.get("x-ratelimit-remaining-requests") is not None:
+                try:
+                    st["req_remaining"] = int(float(headers["x-ratelimit-remaining-requests"]))
+                except ValueError:
+                    pass
+            if headers.get("x-ratelimit-remaining-tokens") is not None:
+                try:
+                    st["tok_remaining"] = int(float(headers["x-ratelimit-remaining-tokens"]))
+                except ValueError:
+                    pass
+            if headers.get("x-ratelimit-reset-requests"):
+                st["req_reset"] = headers["x-ratelimit-reset-requests"]
+            if headers.get("x-ratelimit-reset-tokens"):
+                st["tok_reset"] = headers["x-ratelimit-reset-tokens"]
+
+        return is_rate_limit, cooldown
+
+    def record_local_fallback(self) -> None:
+        with self._lock:
+            self.total_local_fallbacks += 1
+
+    def format_status_html(self) -> str:
+        now = time.time()
+        with self._lock:
+            enabled = "ON ✅" if (AI_FILTER_ENABLED and AI_API_KEY) else "OFF ⚪"
+            lines = [
+                "🤖 <b>ScoutRateBot — AI Judge &amp; Quota Status</b>",
+                "",
+                f"• <b>AI Judge:</b> {enabled}",
+                f"• <b>Last Active Model:</b> <code>{html.escape(self.last_active_model)}</code> ({self.last_latency_ms}ms)",
+                f"• <b>Calls:</b> {self.total_success}/{self.total_calls} ok | <b>Backup Failovers:</b> {self.total_failovers}",
+                f"• <b>Local Filter Fallbacks:</b> {self.total_local_fallbacks} | <b>Tokens Used:</b> {self.total_tokens_used:,}",
+                "",
+                "<b>Configured AI Chain (Auto-Failover):</b>",
+            ]
+            if not self._targets:
+                lines.append("• <i>No AI targets configured (running on Local Phase 1+2 Filter).</i>")
+            for idx, t in enumerate(self._targets, start=1):
+                st = self._stats.get(t["id"], {})
+                rem_cd = int(st.get("cooldown_until", 0) - now)
+                if rem_cd > 0:
+                    badge = f"⏳ Cooldown ({rem_cd}s) — {st.get('last_status')}"
+                else:
+                    badge = "✅ Ready"
+
+                req_str = (
+                    f"{st['req_remaining']:,}/{st['req_limit']:,}"
+                    if st.get("req_remaining") is not None and st.get("req_limit")
+                    else (f"{st['req_remaining']:,}" if st.get("req_remaining") is not None else "n/a")
+                )
+                tok_str = (
+                    f"{st['tok_remaining']:,}/{st['tok_limit']:,}"
+                    if st.get("tok_remaining") is not None and st.get("tok_limit")
+                    else (f"{st['tok_remaining']:,}" if st.get("tok_remaining") is not None else "n/a")
+                )
+                reset_parts = []
+                if st.get("req_reset"):
+                    reset_parts.append(f"req:{st['req_reset']}")
+                if st.get("tok_reset"):
+                    reset_parts.append(f"tok:{st['tok_reset']}")
+                reset_str = ", ".join(reset_parts) if reset_parts else "n/a"
+
+                lines.append(
+                    f"\n<b>{idx}. [{html.escape(t['role'])}]</b> <code>{html.escape(t['model'])}</code>\n"
+                    f"   Status: {html.escape(badge)}\n"
+                    f"   Req Left: <code>{html.escape(req_str)}</code> | Tok Left: <code>{html.escape(tok_str)}</code>\n"
+                    f"   Reset: <code>{html.escape(reset_str)}</code> | 429s: {st.get('rate_limits', 0)}"
+                )
+
+            lines.append(
+                "\n🛡️ <b>Tier-3 Safety Net:</b> Local Phase 1+2 Filter (always active — zero user errors if all AI limits exceed)."
+            )
+            return "\n".join(lines)
+
+
+owner_alerts = OwnerAlertManager()
+ai_monitor = AIJudgeMonitor()
+
+
+def _call_ai_endpoint_sync(
+    query: str,
+    items_payload: list[dict],
+    *,
+    api_base_url: str,
+    api_key: str,
+    model: str,
+) -> tuple[Optional[set[int]], dict[str, str], dict]:
+    url = f"{api_base_url.rstrip('/')}/chat/completions"
     system_prompt = (
         "You are a strict marketplace deal filter. Given a user search query and candidate Telegram posts, "
         "return ONLY valid JSON: {\"keep_ids\": [list of integer ids]}. "
@@ -1115,7 +1593,7 @@ def _call_ai_judge_sync(query: str, items_payload: list[dict]) -> Optional[set[i
     user_payload = json.dumps({"query": query, "candidates": items_payload}, ensure_ascii=False)
     body = json.dumps(
         {
-            "model": AI_MODEL,
+            "model": model,
             "temperature": 0,
             "messages": [
                 {"role": "system", "content": system_prompt},
@@ -1128,29 +1606,47 @@ def _call_ai_judge_sync(query: str, items_payload: list[dict]) -> Optional[set[i
         url,
         data=body,
         headers={
-            "Authorization": f"Bearer {AI_API_KEY}",
+            "Authorization": f"Bearer {api_key}",
             "Content-Type": "application/json",
             "User-Agent": "ScoutRateBot/1.0",
         },
         method="POST",
     )
     with urllib.request.urlopen(req, timeout=AI_TIMEOUT_SECONDS) as resp:
+        headers = {k.lower(): v for k, v in resp.headers.items()}
         raw = resp.read().decode("utf-8", errors="replace")
 
     data = json.loads(raw)
+    usage = data.get("usage") or {}
     content = (data.get("choices") or [{}])[0].get("message", {}).get("content", "")
     match = re.search(r"\{.*\}", content, re.DOTALL)
     if not match:
-        return None
+        return None, headers, usage
     parsed = json.loads(match.group(0))
     keep_ids = parsed.get("keep_ids")
     if not isinstance(keep_ids, list):
-        return None
-    return {int(x) for x in keep_ids if isinstance(x, int) or (isinstance(x, str) and x.isdigit())}
+        return None, headers, usage
+    ids = {int(x) for x in keep_ids if isinstance(x, int) or (isinstance(x, str) and x.isdigit())}
+    return ids, headers, usage
+
+
+def _call_ai_judge_sync(query: str, items_payload: list[dict]) -> Optional[set[int]]:
+    keep_ids, _, _ = _call_ai_endpoint_sync(
+        query,
+        items_payload,
+        api_base_url=AI_API_BASE_URL,
+        api_key=AI_API_KEY,
+        model=AI_MODEL,
+    )
+    return keep_ids
 
 
 async def _ai_judge_listings(query: str, listings: list[Listing]) -> list[Listing]:
     if not (AI_FILTER_ENABLED and AI_API_KEY and listings):
+        return listings
+
+    targets = ai_monitor.get_targets()
+    if not targets:
         return listings
 
     head = listings[:AI_MAX_CANDIDATES]
@@ -1165,26 +1661,109 @@ async def _ai_judge_listings(query: str, listings: list[Listing]) -> list[Listin
         for i, item in enumerate(head)
     ]
 
-    try:
-        keep_ids = await asyncio.wait_for(
-            asyncio.to_thread(_call_ai_judge_sync, query, payload),
-            timeout=AI_TIMEOUT_SECONDS + 0.5,
-        )
-    except Exception as exc:
-        logger.warning("AI judge skipped (fallback to local filter): %s", exc)
-        return listings
+    for idx, target in enumerate(targets):
+        on_cd, _ = ai_monitor.is_on_cooldown(target["id"])
+        if on_cd:
+            continue
 
-    if keep_ids is None:
-        logger.warning("AI judge returned unparseable JSON; using local filter results.")
-        return listings
+        t0 = time.monotonic()
+        try:
+            keep_ids, headers, usage = await asyncio.wait_for(
+                asyncio.to_thread(
+                    _call_ai_endpoint_sync,
+                    query,
+                    payload,
+                    api_base_url=target["base_url"],
+                    api_key=target["api_key"],
+                    model=target["model"],
+                ),
+                timeout=AI_TIMEOUT_SECONDS + 0.5,
+            )
+            latency_ms = int((time.monotonic() - t0) * 1000)
+            low_warn = ai_monitor.record_success(
+                target,
+                headers,
+                usage,
+                latency_ms,
+                used_backup=(idx > 0),
+            )
+            if low_warn:
+                owner_alerts.notify(
+                    f"ai_low:{target['id']}",
+                    "AI Quota Low Warning",
+                    low_warn,
+                    cooldown_seconds=1800,
+                )
+            if keep_ids is None:
+                logger.warning("AI judge (%s) returned unparseable JSON; trying fallback.", target["model"])
+                continue
+            return [item for i, item in enumerate(head) if i in keep_ids] + tail
 
-    return [item for i, item in enumerate(head) if i in keep_ids] + tail
+        except urllib.error.HTTPError as exc:
+            err_headers = {k.lower(): v for k, v in (exc.headers.items() if exc.headers else [])}
+            try:
+                err_body = exc.read().decode("utf-8", errors="replace")[:300]
+            except Exception:
+                err_body = str(exc)
+            is_rl, cooldown = ai_monitor.record_failure(
+                target,
+                status_code=exc.code,
+                headers=err_headers,
+                error_text=err_body,
+            )
+            next_label = targets[idx + 1]["model"] if (idx + 1) < len(targets) else "Local Phase 1+2 Filter"
+            if is_rl:
+                logger.warning(
+                    "AI model %s hit 429 rate limit (cooldown %ss). Failover -> %s",
+                    target["model"],
+                    cooldown,
+                    next_label,
+                )
+                owner_alerts.notify(
+                    f"ai_429:{target['id']}",
+                    "AI Limit Exceeded (Auto-Failover Active)",
+                    f"Model: {target['model']} ({target['role']})\n"
+                    f"Cooldown: ~{cooldown}s\n"
+                    f"Next Backup: {next_label}\n"
+                    f"Detail: {err_body}",
+                    cooldown_seconds=max(cooldown, 120),
+                )
+            else:
+                logger.warning(
+                    "AI model %s HTTP %s (cooldown %ss). Failover -> %s",
+                    target["model"],
+                    exc.code,
+                    cooldown,
+                    next_label,
+                )
+                if exc.code in (401, 403, 404):
+                    owner_alerts.notify(
+                        f"ai_http:{target['id']}:{exc.code}",
+                        f"AI Model Error (HTTP {exc.code})",
+                        f"Model: {target['model']}\nNext Backup: {next_label}\nDetail: {err_body}",
+                        cooldown_seconds=600,
+                    )
 
+        except Exception as exc:
+            _, cooldown = ai_monitor.record_failure(
+                target,
+                status_code=None,
+                headers={},
+                error_text=str(exc),
+            )
+            logger.warning("AI model %s failed (%s); trying next backup.", target["model"], exc)
 
-# =============================================================================
-# 4. MULTI-SESSION WORKER POOL
-# =============================================================================
-
+    # Tier 3: All AI targets exhausted or on cooldown -> seamless zero-error local fallback
+    ai_monitor.record_local_fallback()
+    owner_alerts.notify(
+        "ai_all_exhausted",
+        "All AI Models Exhausted — Local Fallback Active",
+        "All configured AI models/keys hit limits or are on cooldown.\n"
+        "Bot is running smoothly on Tier-3 Local Phase 1+2 Filter with ZERO user errors.\n"
+        "Send /aistatus to view exact reset timers.",
+        cooldown_seconds=900,
+    )
+    return listings
 
 class RollingSellerStore:
     """
@@ -2673,6 +3252,27 @@ def register_handlers(bot: Client, pool: WorkerPool, cache: EphemeralCache) -> N
             parse_mode=ParseMode.HTML,
         )
 
+    @bot.on_message(filters.private & filters.incoming & ~filters.me & filters.command("aistatus"))
+    async def handle_aistatus(_client: Client, msg: Message) -> None:
+        uid = msg.from_user.id if msg.from_user else 0
+        if uid not in _get_owner_alert_ids():
+            return
+        await msg.reply_text(
+            ai_monitor.format_status_html(),
+            parse_mode=_AlertParseMode.HTML,
+            disable_web_page_preview=True,
+        )
+
+    @bot.on_message(filters.private & filters.incoming & ~filters.me & filters.command("testalert"))
+    async def handle_testalert(_client: Client, msg: Message) -> None:
+        uid = msg.from_user.id if msg.from_user else 0
+        if uid not in _get_owner_alert_ids():
+            return
+        await owner_alerts.send_direct(
+            "Test Alert — Owner Automation Active",
+            "Owner error DM alerts, AI quota monitoring, and 3-tier backup failover are live.",
+        )
+
     @bot.on_message(filters.private & filters.incoming & ~filters.me & filters.command("sync"))
     async def sync_cmd(_: Client, message: Message) -> None:
         if not message.from_user or not _is_admin(message.from_user.id):
@@ -2692,7 +3292,7 @@ def register_handlers(bot: Client, pool: WorkerPool, cache: EphemeralCache) -> N
         & filters.incoming
         & ~filters.me
         & filters.text
-        & ~filters.command(["start", "about", "help", "status", "sync"])
+        & ~filters.command(["start", "about", "help", "status", "sync", "aistatus", "testalert"])
     )
     async def text_search(_: Client, message: Message) -> None:
         if not message.from_user or message.from_user.is_bot or not message.text:
@@ -2862,13 +3462,39 @@ async def main() -> None:
     await bot.start()
     cache.start_cleanup_loop(interval_seconds=30)
 
+    loop = asyncio.get_running_loop()
+    owner_alerts.attach(bot, loop)
+    err_handler = OwnerErrorLogHandler(owner_alerts)
+    logger.addHandler(err_handler)
+
+    def _loop_exception_handler(_loop, context) -> None:
+        err_msg = context.get("message") or "Unhandled asyncio task exception"
+        exc = context.get("exception")
+        if exc:
+            tb = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+            detail = err_msg + "\n" + tb
+        else:
+            detail = err_msg
+        owner_alerts.notify("asyncio_unhandled", "Unhandled Asyncio Exception", detail)
+        _loop.default_exception_handler(context)
+
+    loop.set_exception_handler(_loop_exception_handler)
+
     me = await bot.get_me()
     logger.info("Scout Rate is live as @%s (ID: %s)", me.username, me.id)
 
     try:
         await idle()
+    except Exception as exc:
+        await owner_alerts.send_direct(
+            "Fatal Bot Crash",
+            "".join(traceback.format_exception(type(exc), exc, exc.__traceback__)),
+        )
+        raise
     finally:
         logger.info("Shutting down cleanly...")
+        logger.removeHandler(err_handler)
+        owner_alerts.detach()
         await cache.stop_cleanup_loop()
         await bot.stop()
         await pool.stop()
