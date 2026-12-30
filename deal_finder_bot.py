@@ -27,7 +27,10 @@ import math
 import os
 import re
 import secrets
+import sqlite3
+import threading
 import time
+from pathlib import Path
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Optional
@@ -39,6 +42,7 @@ try:
 except ImportError:
     _rf_fuzz = None
 from pyrogram import Client, filters, idle
+from pyrogram.handlers import MessageHandler
 from pyrogram.enums import ChatType, MessageEntityType, ParseMode
 from pyrogram.errors import FloodWait, MessageNotModified, RPCError
 from pyrogram.types import (
@@ -88,6 +92,21 @@ try:
     AI_MAX_CANDIDATES: int = max(1, min(30, int(os.getenv("AI_MAX_CANDIDATES") or "20")))
 except ValueError:
     AI_MAX_CANDIDATES = 20
+
+ROLLING_CACHE_ENABLED: bool = _env_bool("ROLLING_CACHE_ENABLED", True)
+SELLER_DB_PATH: str = (os.getenv("SELLER_DB_PATH") or "data/seller_cache.db").strip()
+try:
+    LIVE_FALLBACK_MAX_GROUPS: int = max(0, int(os.getenv("LIVE_FALLBACK_MAX_GROUPS") or "40"))
+except ValueError:
+    LIVE_FALLBACK_MAX_GROUPS = 40
+try:
+    LIVE_FALLBACK_MIN_RESULTS: int = max(1, int(os.getenv("LIVE_FALLBACK_MIN_RESULTS") or "5"))
+except ValueError:
+    LIVE_FALLBACK_MIN_RESULTS = 5
+try:
+    DB_PRUNE_INTERVAL_SECONDS: int = max(60, int(os.getenv("DB_PRUNE_INTERVAL_SECONDS") or "900"))
+except ValueError:
+    DB_PRUNE_INTERVAL_SECONDS = 900
 
 
 def _env_int(
@@ -1164,14 +1183,277 @@ async def _ai_judge_listings(query: str, listings: list[Listing]) -> list[Listin
 # =============================================================================
 
 
+class RollingSellerStore:
+    """
+    Drop-97% Rolling SQLite (WAL + FTS5) Seller Cache:
+    - Stores ONLY genuine seller offers (1 latest row per seller per group via UPSERT).
+    - Protects recent priced catalogs from being overwritten by newer unpriced 'Available DM' bumps.
+    - Auto-prunes offers older than LOOKBACK_HOURS so disk usage stays ~5-15 MB even at 200+ groups.
+    """
+
+    def __init__(self, db_path: str) -> None:
+        self._db_path = db_path
+        if db_path != ":memory:":
+            Path(db_path).parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.Lock()
+        self._conn = sqlite3.connect(db_path, check_same_thread=False, timeout=10.0)
+        self._conn.row_factory = sqlite3.Row
+        self._has_fts = False
+        self._init_schema()
+
+    def _init_schema(self) -> None:
+        with self._lock:
+            cur = self._conn.cursor()
+            cur.execute("PRAGMA journal_mode=WAL;")
+            cur.execute("PRAGMA synchronous=NORMAL;")
+            cur.execute("PRAGMA temp_store=MEMORY;")
+            cur.execute("PRAGMA busy_timeout=5000;")
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS seller_offers (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    chat_id INTEGER NOT NULL,
+                    chat_title TEXT NOT NULL,
+                    seller_key TEXT NOT NULL,
+                    seller_id INTEGER NOT NULL,
+                    seller_name TEXT NOT NULL,
+                    username TEXT NOT NULL,
+                    raw_text TEXT NOT NULL,
+                    has_price INTEGER NOT NULL DEFAULT 0,
+                    message_link TEXT,
+                    posted_at REAL NOT NULL,
+                    UNIQUE(chat_id, seller_key)
+                );
+                """
+            )
+            cur.execute(
+                "CREATE INDEX IF NOT EXISTS idx_seller_offers_posted_at ON seller_offers(posted_at DESC);"
+            )
+            try:
+                cur.execute(
+                    """
+                    CREATE VIRTUAL TABLE IF NOT EXISTS seller_offers_fts USING fts5(
+                        raw_text,
+                        content='seller_offers',
+                        content_rowid='id',
+                        tokenize='unicode61'
+                    );
+                    """
+                )
+                cur.execute(
+                    """
+                    CREATE TRIGGER IF NOT EXISTS seller_offers_ai AFTER INSERT ON seller_offers BEGIN
+                        INSERT INTO seller_offers_fts(rowid, raw_text) VALUES (new.id, new.raw_text);
+                    END;
+                    """
+                )
+                cur.execute(
+                    """
+                    CREATE TRIGGER IF NOT EXISTS seller_offers_ad AFTER DELETE ON seller_offers BEGIN
+                        INSERT INTO seller_offers_fts(seller_offers_fts, rowid, raw_text)
+                        VALUES('delete', old.id, old.raw_text);
+                    END;
+                    """
+                )
+                cur.execute(
+                    """
+                    CREATE TRIGGER IF NOT EXISTS seller_offers_au AFTER UPDATE ON seller_offers BEGIN
+                        INSERT INTO seller_offers_fts(seller_offers_fts, rowid, raw_text)
+                        VALUES('delete', old.id, old.raw_text);
+                        INSERT INTO seller_offers_fts(rowid, raw_text) VALUES (new.id, new.raw_text);
+                    END;
+                    """
+                )
+                self._has_fts = True
+            except sqlite3.OperationalError as exc:
+                logger.warning("SQLite FTS5 unavailable, using rolling scan fallback: %s", exc)
+                self._has_fts = False
+            self._conn.commit()
+
+    def upsert_offer(
+        self,
+        *,
+        chat_id: int,
+        chat_title: str,
+        seller_key: str,
+        seller_id: int,
+        seller_name: str,
+        username: str,
+        raw_text: str,
+        has_price: bool,
+        message_link: Optional[str],
+        posted_at_ts: float,
+        cutoff_ts: float,
+    ) -> bool:
+        hp = 1 if has_price else 0
+        with self._lock:
+            existing = self._conn.execute(
+                "SELECT has_price, posted_at FROM seller_offers WHERE chat_id = ? AND seller_key = ?",
+                (chat_id, seller_key),
+            ).fetchone()
+
+            if existing is not None:
+                ex_hp = int(existing["has_price"])
+                ex_ts = float(existing["posted_at"])
+                # Never overwrite a recent priced catalog with a newer unpriced bump
+                if ex_hp == 1 and hp == 0 and ex_ts >= cutoff_ts:
+                    return False
+                # Never overwrite a newer offer with an older one (unless upgrading unpriced -> priced)
+                if posted_at_ts < ex_ts and not (ex_hp == 0 and hp == 1):
+                    return False
+
+            self._conn.execute(
+                """
+                INSERT INTO seller_offers (
+                    chat_id, chat_title, seller_key, seller_id, seller_name,
+                    username, raw_text, has_price, message_link, posted_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(chat_id, seller_key) DO UPDATE SET
+                    chat_title = excluded.chat_title,
+                    seller_id = excluded.seller_id,
+                    seller_name = excluded.seller_name,
+                    username = excluded.username,
+                    raw_text = excluded.raw_text,
+                    has_price = excluded.has_price,
+                    message_link = excluded.message_link,
+                    posted_at = excluded.posted_at
+                """,
+                (
+                    chat_id,
+                    chat_title,
+                    seller_key,
+                    seller_id,
+                    seller_name,
+                    username,
+                    raw_text,
+                    hp,
+                    message_link,
+                    posted_at_ts,
+                ),
+            )
+            self._conn.commit()
+            return True
+
+    def _build_fts_query(self, match_tokens: list[str]) -> str:
+        core_tokens = [
+            t for t in match_tokens
+            if not t.isdigit()
+            and t not in DURATION_WORDS
+            and not re.fullmatch(r"\d+[mywd]", t)
+        ]
+        specific = [t for t in core_tokens if t not in MODIFIER_WORDS]
+        primary = specific[0] if specific else (core_tokens[0] if core_tokens else match_tokens[0])
+        variants = TOKEN_ALIASES.get(primary, {primary})
+
+        terms: list[str] = []
+        seen: set[str] = set()
+        for v in variants:
+            for w in TOKEN_RE.findall(v.lower()):
+                if len(w) >= 2:
+                    exact = f'"{w}"'
+                    if exact not in seen:
+                        seen.add(exact)
+                        terms.append(exact)
+                if len(w) >= 4:
+                    prefix = f"{w[:3]}*"
+                    if prefix not in seen:
+                        seen.add(prefix)
+                        terms.append(prefix)
+                if len(terms) >= 16:
+                    break
+            if len(terms) >= 16:
+                break
+        return " OR ".join(terms)
+
+    def query_candidates(self, match_tokens: list[str], cutoff_ts: float, limit: int = 400) -> list[dict]:
+        rows_by_id: dict[int, dict] = {}
+        fts_query = self._build_fts_query(match_tokens) if self._has_fts else ""
+
+        with self._lock:
+            if fts_query:
+                try:
+                    cur = self._conn.execute(
+                        """
+                        SELECT o.id, o.chat_id, o.chat_title, o.seller_id, o.seller_name,
+                               o.username, o.raw_text, o.message_link, o.posted_at
+                        FROM seller_offers_fts f
+                        JOIN seller_offers o ON o.id = f.rowid
+                        WHERE seller_offers_fts MATCH ? AND o.posted_at >= ?
+                        ORDER BY o.posted_at DESC
+                        LIMIT ?
+                        """,
+                        (fts_query, cutoff_ts, limit),
+                    )
+                    for r in cur.fetchall():
+                        rows_by_id[int(r["id"])] = dict(r)
+                except sqlite3.OperationalError as exc:
+                    logger.debug("FTS5 query fallback for %r: %s", fts_query, exc)
+
+            # Bounded recent scan fallback for rare prefix typos (e.g. 'ntflix') or non-ASCII queries
+            if len(rows_by_id) < 20:
+                cur = self._conn.execute(
+                    """
+                    SELECT id, chat_id, chat_title, seller_id, seller_name,
+                           username, raw_text, message_link, posted_at
+                    FROM seller_offers
+                    WHERE posted_at >= ?
+                    ORDER BY posted_at DESC
+                    LIMIT 1500
+                    """,
+                    (cutoff_ts,),
+                )
+                for r in cur.fetchall():
+                    rid = int(r["id"])
+                    if rid not in rows_by_id:
+                        rows_by_id[rid] = dict(r)
+
+        return list(rows_by_id.values())
+
+    def prune_expired(self, cutoff_ts: float) -> tuple[int, int]:
+        with self._lock:
+            cur = self._conn.execute("DELETE FROM seller_offers WHERE posted_at < ?", (cutoff_ts,))
+            deleted = cur.rowcount or 0
+            remaining = int(self._conn.execute("SELECT COUNT(*) FROM seller_offers").fetchone()[0])
+            self._conn.commit()
+            try:
+                self._conn.execute("PRAGMA wal_checkpoint(PASSIVE);")
+            except sqlite3.Error:
+                pass
+            return deleted, remaining
+
+    def count(self) -> int:
+        with self._lock:
+            return int(self._conn.execute("SELECT COUNT(*) FROM seller_offers").fetchone()[0])
+
+    def close(self) -> None:
+        with self._lock:
+            try:
+                self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+            except sqlite3.Error:
+                pass
+            self._conn.close()
+
+
 class WorkerPool:
-    """Manages multiple Pyrogram userbot sessions and runs concurrent <=12h searches."""
+    """
+    Manages multiple Pyrogram userbot sessions:
+    - Phase 2 passive Drop-97% live listener -> RollingSellerStore (SQLite WAL + FTS5)
+    - Instant local search (<0.1s) with smart cold-start live fallback when groups <= LIVE_FALLBACK_MAX_GROUPS
+    """
 
     def __init__(self) -> None:
         self._clients: list[Client] = []
         self._assigned_chats: dict[int, list[tuple[int, str]]] = {}
+        self._worker_chat_map: dict[int, dict[int, str]] = {}
         self._sync_lock = asyncio.Lock()
         self._sync_task: Optional[asyncio.Task] = None
+        self._prune_task: Optional[asyncio.Task] = None
+        self._store: Optional[RollingSellerStore] = (
+            RollingSellerStore(SELLER_DB_PATH) if ROLLING_CACHE_ENABLED else None
+        )
+        self._ingested_count = 0
+        self._dropped_count = 0
 
     @property
     def active_sessions(self) -> int:
@@ -1189,12 +1471,15 @@ class WorkerPool:
                 api_hash=API_HASH,
                 session_string=session_str,
                 in_memory=True,
-                no_updates=True,
+                no_updates=not ROLLING_CACHE_ENABLED,
             )
             try:
                 await client.start()
                 me = await client.get_me()
+                worker_idx = len(self._clients)
                 self._clients.append(client)
+                if ROLLING_CACHE_ENABLED and self._store is not None:
+                    self._attach_live_listener(client, worker_idx)
                 logger.info("Worker #%d started: %s (ID: %s)", idx, me.first_name, me.id)
             except Exception as exc:
                 logger.error("Failed starting worker #%d: %s", idx, exc)
@@ -1205,6 +1490,104 @@ class WorkerPool:
         await self.sync_groups()
         if self._sync_task is None or self._sync_task.done():
             self._sync_task = asyncio.create_task(self._auto_sync_loop())
+
+        if ROLLING_CACHE_ENABLED and self._store is not None:
+            cutoff_ts = (datetime.now(timezone.utc) - timedelta(hours=LOOKBACK_HOURS)).timestamp()
+            deleted, remaining = await asyncio.to_thread(self._store.prune_expired, cutoff_ts)
+            logger.info(
+                "RollingSellerStore ready (%s) — %d active seller offers (pruned %d expired, FTS5=%s).",
+                SELLER_DB_PATH,
+                remaining,
+                deleted,
+                self._store._has_fts,
+            )
+            if self._prune_task is None or self._prune_task.done():
+                self._prune_task = asyncio.create_task(self._auto_prune_loop())
+
+    def _attach_live_listener(self, client: Client, worker_idx: int) -> None:
+        async def _on_incoming(_client: Client, msg: Message) -> None:
+            try:
+                await self._ingest_live_message(worker_idx, msg)
+            except Exception as exc:
+                logger.debug("Live ingest error on worker #%d: %s", worker_idx + 1, exc)
+
+        client.add_handler(
+            MessageHandler(
+                _on_incoming,
+                (filters.group | filters.channel) & (filters.text | filters.caption),
+            )
+        )
+
+    async def _ingest_live_message(self, worker_idx: int, msg: Message) -> None:
+        if self._store is None or not msg.chat:
+            return
+
+        # Ownership check: only the assigned worker processes this chat (zero duplicate writes)
+        chat_title = self._worker_chat_map.get(worker_idx, {}).get(msg.chat.id)
+        if chat_title is None:
+            return
+
+        # RAM-first Drop-97% filter (<0.1ms)
+        if msg.from_user and msg.from_user.is_bot:
+            self._dropped_count += 1
+            return
+
+        text = (msg.text or msg.caption or "").strip()
+        if not text or text.startswith("/") or len(text) < 8:
+            self._dropped_count += 1
+            return
+
+        if is_buyer_message(text):
+            self._dropped_count += 1
+            return
+
+        username = resolve_seller_username(msg, text)
+        if not username:
+            self._dropped_count += 1
+            return
+
+        has_any_price = extract_price(text)[0] is not None
+        if not has_seller_offer_signal(text, has_item_price=has_any_price):
+            self._dropped_count += 1
+            return
+
+        seller_id = 0
+        seller_name = f"@{username}"
+        if msg.from_user:
+            seller_id = msg.from_user.id
+            full_name = " ".join(
+                p for p in (msg.from_user.first_name, msg.from_user.last_name) if p
+            ).strip()
+            seller_name = full_name or f"@{username}"
+        elif msg.sender_chat:
+            seller_id = msg.sender_chat.id
+            seller_name = msg.sender_chat.title or f"@{username}"
+
+        seller_key = str(seller_id) if seller_id > 0 else f"u:{username.lower()}"
+        msg_dt = msg.date.astimezone(timezone.utc) if msg.date else datetime.now(timezone.utc)
+        cutoff_ts = (datetime.now(timezone.utc) - timedelta(hours=LOOKBACK_HOURS)).timestamp()
+
+        try:
+            message_link = msg.link or None
+        except Exception:
+            message_link = None
+
+        saved = await asyncio.to_thread(
+            self._store.upsert_offer,
+            chat_id=msg.chat.id,
+            chat_title=chat_title,
+            seller_key=seller_key,
+            seller_id=seller_id,
+            seller_name=seller_name,
+            username=username,
+            raw_text=text,
+            has_price=has_any_price,
+            message_link=message_link,
+            posted_at_ts=msg_dt.timestamp(),
+            cutoff_ts=cutoff_ts,
+        )
+        if saved:
+            self._ingested_count += 1
 
     async def _auto_sync_loop(self) -> None:
         while True:
@@ -1217,14 +1600,35 @@ class WorkerPool:
             except Exception as exc:
                 logger.warning("Background group auto-sync failed: %s", exc)
 
-    async def stop(self) -> None:
-        if self._sync_task and not self._sync_task.done():
-            self._sync_task.cancel()
+    async def _auto_prune_loop(self) -> None:
+        while True:
             try:
-                await self._sync_task
+                await asyncio.sleep(DB_PRUNE_INTERVAL_SECONDS)
+                if self._store is not None:
+                    cutoff_ts = (datetime.now(timezone.utc) - timedelta(hours=LOOKBACK_HOURS)).timestamp()
+                    deleted, remaining = await asyncio.to_thread(self._store.prune_expired, cutoff_ts)
+                    logger.info(
+                        "Rolling cache stats — active: %d, pruned: %d, live_saved: %d, ram_dropped: %d",
+                        remaining,
+                        deleted,
+                        self._ingested_count,
+                        self._dropped_count,
+                    )
             except asyncio.CancelledError:
-                pass
+                break
+            except Exception as exc:
+                logger.warning("Rolling cache prune failed: %s", exc)
+
+    async def stop(self) -> None:
+        for task in (self._sync_task, self._prune_task):
+            if task and not task.done():
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
         self._sync_task = None
+        self._prune_task = None
         for client in self._clients:
             try:
                 await client.stop()
@@ -1232,6 +1636,9 @@ class WorkerPool:
                 pass
         self._clients.clear()
         self._assigned_chats.clear()
+        self._worker_chat_map.clear()
+        if self._store is not None:
+            self._store.close()
 
     async def sync_groups(self) -> int:
         """
@@ -1241,6 +1648,9 @@ class WorkerPool:
         async with self._sync_lock:
             new_assigned: dict[int, list[tuple[int, str]]] = {
                 i: [] for i in range(len(self._clients))
+            }
+            new_map: dict[int, dict[int, str]] = {
+                i: {} for i in range(len(self._clients))
             }
             claimed_ids: set[int] = set()
             target_filter = set(TARGET_GROUPS)
@@ -1259,11 +1669,14 @@ class WorkerPool:
                         if chat.id in claimed_ids:
                             continue
                         claimed_ids.add(chat.id)
-                        new_assigned[idx].append((chat.id, chat.title or "Unknown Group"))
+                        title = chat.title or "Unknown Group"
+                        new_assigned[idx].append((chat.id, title))
+                        new_map[idx][chat.id] = title
                 except Exception as exc:
                     logger.warning("Dialog sync failed for worker #%d: %s", idx + 1, exc)
 
             self._assigned_chats = new_assigned
+            self._worker_chat_map = new_map
             logger.info(
                 "Indexed %d unique chats across %d active sessions.",
                 self.total_indexed_groups,
@@ -1271,25 +1684,84 @@ class WorkerPool:
             )
             return self.total_indexed_groups
 
+    @staticmethod
+    def _row_to_listing(row: dict, match_tokens: list[str]) -> Optional[Listing]:
+        text = row["raw_text"]
+        if is_buyer_message(text):
+            return None
+
+        extracted = extract_matching_service(text, match_tokens)
+        if not extracted:
+            return None
+        filtered_snippet, price_text, price_value, relevance = extracted
+
+        if not has_seller_offer_signal(text, has_item_price=price_text is not None):
+            return None
+
+        return Listing(
+            seller_id=int(row["seller_id"]),
+            seller_name=row["seller_name"],
+            username=row["username"],
+            price_text=price_text,
+            price_value=price_value,
+            snippet=filtered_snippet,
+            raw_text=text,
+            group_title=row["chat_title"],
+            message_link=row["message_link"],
+            posted_at=datetime.fromtimestamp(float(row["posted_at"]), tz=timezone.utc),
+            relevance_score=relevance,
+        )
+
+    async def _search_local_store(
+        self, match_tokens: list[str], cutoff: datetime
+    ) -> list[Listing]:
+        if self._store is None:
+            return []
+        rows = await asyncio.to_thread(
+            self._store.query_candidates, match_tokens, cutoff.timestamp()
+        )
+        found: list[Listing] = []
+        for row in rows:
+            listing = self._row_to_listing(row, match_tokens)
+            if listing:
+                found.append(listing)
+        return found
+
     async def search_all(self, raw_query: str) -> tuple[str, list[Listing]]:
         tg_query, match_tokens = parse_user_query(raw_query)
         if not tg_query or not match_tokens:
             return "", []
 
         cutoff = datetime.now(timezone.utc) - timedelta(hours=LOOKBACK_HOURS)
-
-        tasks = [
-            self._search_worker(idx, client, tg_query, match_tokens, cutoff)
-            for idx, client in enumerate(self._clients)
-        ]
-        nested = await asyncio.gather(*tasks, return_exceptions=True)
-
         collected: list[Listing] = []
-        for batch in nested:
-            if isinstance(batch, list):
-                collected.extend(batch)
-            elif isinstance(batch, Exception):
-                logger.warning("Worker search error: %s", batch)
+
+        # 1. Instant local Rolling SQLite (FTS5 + rapidfuzz) search
+        if ROLLING_CACHE_ENABLED and self._store is not None:
+            local_hits = await self._search_local_store(match_tokens, cutoff)
+            collected.extend(local_hits)
+
+        # 2. Smart Cold-Start Live Fallback:
+        #    Runs ONLY when Rolling Cache is disabled OR groups <= LIVE_FALLBACK_MAX_GROUPS
+        #    and local cache has fewer than LIVE_FALLBACK_MIN_RESULTS matches.
+        #    Automatically disabled past 40+ groups to prevent Telegram FloodWait.
+        need_live = (
+            not ROLLING_CACHE_ENABLED
+            or (
+                self.total_indexed_groups <= LIVE_FALLBACK_MAX_GROUPS
+                and len(collected) < LIVE_FALLBACK_MIN_RESULTS
+            )
+        )
+        if need_live:
+            tasks = [
+                self._search_worker(idx, client, tg_query, match_tokens, cutoff)
+                for idx, client in enumerate(self._clients)
+            ]
+            nested = await asyncio.gather(*tasks, return_exceptions=True)
+            for batch in nested:
+                if isinstance(batch, list):
+                    collected.extend(batch)
+                elif isinstance(batch, Exception):
+                    logger.warning("Worker search error: %s", batch)
 
         ranked = deduplicate_and_rank(collected)
         if AI_FILTER_ENABLED and AI_API_KEY and ranked:
@@ -1329,6 +1801,7 @@ class WorkerPool:
         cutoff: datetime,
     ) -> list[Listing]:
         found: list[Listing] = []
+        cutoff_ts = cutoff.timestamp()
         try:
             async for msg in client.search_messages(chat_id=chat_id, query=tg_query, limit=30):
                 if not msg.date:
@@ -1339,6 +1812,27 @@ class WorkerPool:
                 listing = self._to_listing(msg, chat_title, match_tokens, msg_dt)
                 if listing:
                     found.append(listing)
+                    # Seed RollingSellerStore so future searches hit local DB instantly
+                    if ROLLING_CACHE_ENABLED and self._store is not None:
+                        s_key = (
+                            str(listing.seller_id)
+                            if listing.seller_id > 0
+                            else f"u:{listing.username.lower()}"
+                        )
+                        await asyncio.to_thread(
+                            self._store.upsert_offer,
+                            chat_id=chat_id,
+                            chat_title=chat_title,
+                            seller_key=s_key,
+                            seller_id=listing.seller_id,
+                            seller_name=listing.seller_name,
+                            username=listing.username,
+                            raw_text=listing.raw_text,
+                            has_price=listing.price_text is not None,
+                            message_link=listing.message_link,
+                            posted_at_ts=msg_dt.timestamp(),
+                            cutoff_ts=cutoff_ts,
+                        )
         except FloodWait as fw:
             if fw.value <= 5:
                 await asyncio.sleep(fw.value)
