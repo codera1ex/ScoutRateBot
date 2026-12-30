@@ -247,6 +247,7 @@ class Listing:
     message_link: Optional[str]
     posted_at: datetime
     relevance_score: int = 0
+    ai_unverified: bool = False
 
 
 @dataclass(slots=True)
@@ -1706,6 +1707,20 @@ def _rank_listings_for_query(query: str, listings: list[Listing]) -> list[Listin
     return sorted(listings, key=_key)
 
 
+
+def _apply_ai_fallback(head: list, tail: list, keep_ids: set) -> list:
+    kept = [item for i, item in enumerate(head) if i in keep_ids]
+    if kept:
+        return kept + tail
+    fallback = []
+    for item in head[:3]:
+        try:
+            item.ai_unverified = True
+        except Exception:
+            pass
+        fallback.append(item)
+    return fallback
+
 async def _ai_judge_listings(query: str, listings: list[Listing]) -> list[Listing]:
     if not (AI_FILTER_ENABLED and AI_API_KEY and listings):
         return listings
@@ -1763,7 +1778,7 @@ async def _ai_judge_listings(query: str, listings: list[Listing]) -> list[Listin
             if keep_ids is None:
                 logger.warning("AI judge (%s) returned unparseable JSON; trying fallback.", target["model"])
                 continue
-            return [item for i, item in enumerate(head) if i in keep_ids] + tail
+            return _apply_ai_fallback(head, tail, keep_ids)
 
         except urllib.error.HTTPError as exc:
             err_headers = {k.lower(): v for k, v in (exc.headers.items() if exc.headers else [])}
