@@ -20,6 +20,9 @@ Run:
 """
 
 import asyncio
+import json
+import urllib.request
+import urllib.error
 import hashlib
 import html
 import logging
