@@ -1,0 +1,16 @@
+[Unit]
+Description=Scout Rate Telegram Bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+WorkingDirectory=/home/ubuntu/deal_finder
+EnvironmentFile=/home/ubuntu/deal_finder/.env
+ExecStart=/home/ubuntu/deal_finder/venv/bin/python3 /home/ubuntu/deal_finder/deal_finder_bot.py
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

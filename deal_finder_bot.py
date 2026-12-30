@@ -1,0 +1,2124 @@
+"""
+Scout Rate — Clean Single-File Production Build (Pyrofork / Pyrogram)
+Features:
+  - Main Bot + Multi-Session Userbot Worker Pool
+  - Auto-syncs ALL unique groups & channels across all connected assistant sessions
+  - Clean minimal UI using <pre> and <blockquote> cards + dedicated /about, /help & Home fallbacks
+  - Multi-Service Post Filter: extracts ONLY the requested item & its exact price from long rate-lists
+  - Strict Username Resolver: text @mention / t.me link first -> profile username fallback -> ignore if none
+  - Strict Buyer & Casual-Chat Auto-Filter (Hindi, Hinglish & English): skips buyer requests & normal banter
+  - Multi-Currency Price Detection + Automatic Low-to-High Price Sorting (no extra sort buttons)
+  - Strict 12-hour max lookback cap + crash-proof .env parsing + admin commands disabled by default
+  - Seller & Spam deduplication + 2-min auto-clean RAM cache
+
+Setup:
+  pip install pyrofork tgcrypto python-dotenv
+
+Run:
+  Set API_ID, API_HASH, BOT_TOKEN, SESSION_STRINGS in .env, then:
+  python3 deal_finder_bot.py
+"""
+
+import asyncio
+import hashlib
+import html
+import logging
+import math
+import os
+import re
+import secrets
+import time
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from typing import Optional
+
+from dotenv import load_dotenv
+from pyrogram import Client, filters, idle
+from pyrogram.enums import ChatType, MessageEntityType, ParseMode
+from pyrogram.errors import FloodWait, MessageNotModified, RPCError
+from pyrogram.types import (
+    CallbackQuery,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Message,
+    MessageEntity,
+)
+
+load_dotenv()
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s | %(levelname)-7s | %(name)s | %(message)s",
+)
+logger = logging.getLogger("deal_finder")
+
+
+# =============================================================================
+# 1. CRASH-PROOF CONFIGURATION (.env values override defaults safely)
+# =============================================================================
+
+MAX_LOOKBACK_HOURS = 12
+
+
+def _env_int(
+    name: str,
+    default: int,
+    min_val: Optional[int] = None,
+    max_val: Optional[int] = None,
+) -> int:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        val = default
+    else:
+        try:
+            val = int(float(raw.strip()))
+        except (ValueError, TypeError):
+            logger.warning("Invalid integer for %s=%r; using default %d.", name, raw, default)
+            val = default
+    if min_val is not None:
+        val = max(min_val, val)
+    if max_val is not None:
+        val = min(max_val, val)
+    return val
+
+
+def _env_float(
+    name: str,
+    default: float,
+    min_val: Optional[float] = None,
+    max_val: Optional[float] = None,
+) -> float:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        val = default
+    else:
+        try:
+            val = float(raw.strip())
+            if not math.isfinite(val):
+                raise ValueError("non-finite")
+        except (ValueError, TypeError):
+            logger.warning("Invalid float for %s=%r; using default %s.", name, raw, default)
+            val = default
+    if min_val is not None:
+        val = max(min_val, val)
+    if max_val is not None:
+        val = min(max_val, val)
+    return val
+
+
+def _parse_target_groups(raw: str) -> list[int | str]:
+    groups: list[int | str] = []
+    for item in raw.split(","):
+        g = item.strip()
+        if not g:
+            continue
+        if re.fullmatch(r"-?\d+", g):
+            groups.append(int(g))
+        else:
+            cleaned = g.lstrip("@").strip()
+            if re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_]{3,31}", cleaned):
+                groups.append(cleaned)
+            else:
+                logger.warning("Ignoring invalid TARGET_GROUPS entry: %r", g)
+    return groups
+
+
+def _parse_admin_ids(raw: str) -> list[int]:
+    admins: list[int] = []
+    for item in raw.split(","):
+        s = item.strip()
+        if re.fullmatch(r"\d+", s):
+            admins.append(int(s))
+    return admins
+
+
+API_ID = _env_int("API_ID", 0, min_val=0)
+API_HASH = (os.getenv("API_HASH") or "").strip()
+BOT_TOKEN = (os.getenv("BOT_TOKEN") or "").strip()
+
+# Comma-separated Pyrogram string sessions in .env
+SESSION_STRINGS: list[str] = [
+    s.strip() for s in (os.getenv("SESSION_STRINGS") or "").split(",") if s.strip()
+]
+
+# Leave TARGET_GROUPS empty in .env to auto-sync ALL groups & channels joined by your assistant sessions
+TARGET_GROUPS: list[int | str] = _parse_target_groups(os.getenv("TARGET_GROUPS") or "")
+
+# Admin user IDs for /status and /sync (empty = admin commands DISABLED by default for security)
+ADMIN_IDS: list[int] = _parse_admin_ids(os.getenv("ADMIN_IDS") or "")
+
+BOT_BRAND_NAME = (os.getenv("BOT_BRAND_NAME") or "Scout Rate").strip() or "Scout Rate"
+START_IMAGE = (os.getenv("START_IMAGE") or "start_banner.png").strip()
+SUPPORT_GROUP_URL = (os.getenv("SUPPORT_GROUP_URL") or "").strip()
+LOOKBACK_HOURS = _env_int("LOOKBACK_HOURS", 12, min_val=1, max_val=MAX_LOOKBACK_HOURS)
+CACHE_TTL_SECONDS = _env_int("CACHE_TTL_SECONDS", 120, min_val=30, max_val=3600)
+MAX_CONCURRENT_CHATS = _env_int("MAX_CONCURRENT_CHATS", 5, min_val=1, max_val=25)
+RESULTS_PER_PAGE = _env_int("RESULTS_PER_PAGE", 5, min_val=1, max_val=10)
+USER_COOLDOWN_SECONDS = _env_int("USER_COOLDOWN_SECONDS", 5, min_val=1, max_val=120)
+USD_TO_INR_RATE = _env_float("USD_TO_INR_RATE", 86.0, min_val=1.0, max_val=10000.0)
+
+
+# =============================================================================
+# 2. DATA MODELS & 2-MINUTE EPHEMERAL RAM CACHE
+# =============================================================================
+
+
+@dataclass(slots=True)
+class Listing:
+    seller_id: int
+    seller_name: str
+    username: str  # Always verified (@mention in text or profile username)
+    price_text: Optional[str]
+    price_value: Optional[float]  # Normalized INR equivalent for cross-currency Low->High sort
+    snippet: str  # Only the filtered service line(s) matching the user's query
+    raw_text: str
+    group_title: str
+    message_link: Optional[str]
+    posted_at: datetime
+    relevance_score: int = 0
+
+
+@dataclass(slots=True)
+class SearchSession:
+    search_id: str
+    user_id: int
+    query: str
+    listings: list[Listing]
+    created_at: float
+    expires_at: float
+
+
+class EphemeralCache:
+    """Temporary RAM store — results auto-delete after TTL (no permanent DB)."""
+
+    def __init__(self, ttl_seconds: int = 120) -> None:
+        self._ttl = ttl_seconds
+        self._store: dict[str, SearchSession] = {}
+        self._task: Optional[asyncio.Task] = None
+
+    def put(self, user_id: int, query: str, listings: list[Listing]) -> SearchSession:
+        now = time.monotonic()
+        search_id = secrets.token_hex(4)
+        session = SearchSession(
+            search_id=search_id,
+            user_id=user_id,
+            query=query,
+            listings=listings,
+            created_at=now,
+            expires_at=now + self._ttl,
+        )
+        self._store[search_id] = session
+        return session
+
+    def get(self, search_id: str) -> Optional[SearchSession]:
+        session = self._store.get(search_id)
+        if not session:
+            return None
+        if time.monotonic() >= session.expires_at:
+            self._store.pop(search_id, None)
+            return None
+        return session
+
+    def delete(self, search_id: str) -> None:
+        self._store.pop(search_id, None)
+
+    def purge_expired(self) -> int:
+        now = time.monotonic()
+        expired = [k for k, v in self._store.items() if now >= v.expires_at]
+        for k in expired:
+            self._store.pop(k, None)
+        return len(expired)
+
+    @property
+    def active_count(self) -> int:
+        self.purge_expired()
+        return len(self._store)
+
+    def start_cleanup_loop(self, interval_seconds: int = 30) -> None:
+        if not self._task or self._task.done():
+            self._task = asyncio.create_task(self._cleanup_worker(interval_seconds))
+
+    async def stop_cleanup_loop(self) -> None:
+        if self._task and not self._task.done():
+            self._task.cancel()
+            try:
+                await self._task
+            except asyncio.CancelledError:
+                pass
+        self._store.clear()
+
+    async def _cleanup_worker(self, interval_seconds: int) -> None:
+        while True:
+            await asyncio.sleep(interval_seconds)
+            removed = self.purge_expired()
+            if removed:
+                logger.debug("Auto-cleaned %d expired RAM cache entries.", removed)
+
+
+# =============================================================================
+# 3. QUERY PARSER, MULTI-SERVICE EXTRACTOR, WTB/CHAT FILTER & MULTI-CURRENCY ENGINE
+# =============================================================================
+
+STOP_WORDS = {
+    "mujhe", "mujhko", "mera", "mere", "chahiye", "chaiye", "chahie", "chye",
+    "leni", "lena", "lene", "hai", "hain", "he", "ho", "ka", "ki", "ke", "ko",
+    "se", "me", "mein", "par", "pe", "ek", "bhai", "bro", "yaar", "sir", "ji",
+    "koi", "kisi", "batao", "do", "dena", "dila", "milega", "milegi", "mil",
+    "jayega", "kitne", "kitna", "wala", "wali", "wale", "sasta", "best", "cheap",
+    "i", "want", "need", "buy", "buying", "looking", "for", "find", "search",
+    "get", "give", "a", "an", "the", "of", "in", "on", "to", "with", "please",
+    "pls", "plz", "price", "rate", "cost", "subscription", "sub", "plan",
+    "account", "acc", "service", "deal", "deals", "seller", "sellers",
+}
+
+DURATION_WORDS = {
+    "month", "months", "mo", "m", "year", "years", "yr", "y",
+    "day", "days", "week", "weeks",
+}
+
+MODIFIER_WORDS = {
+    "usa", "us", "uk", "ind", "india", "indian", "global", "intl", "international",
+    "fresh", "old", "new", "aged", "bulk", "private", "shared", "personal",
+    "pro", "plus", "premium", "vip", "4k", "uhd", "hd", "original", "verified",
+    "working", "active", "live", "real", "id", "ids", "number", "num", "otp",
+}
+
+TOKEN_ALIASES: dict[str, set[str]] = {
+    "chatgpt": {"chatgpt", "gpt", "openai"},
+    "gpt": {"chatgpt", "gpt", "openai"},
+    "youtube": {"youtube", "yt"},
+    "yt": {"youtube", "yt"},
+    "netflix": {"netflix", "nf"},
+    "nf": {"netflix", "nf"},
+    "spotify": {"spotify", "sp"},
+    "prime": {"prime", "amazon"},
+    "canva": {"canva"},
+    "whatsapp": {"whatsapp", "wapp", "wa"},
+    "wa": {"whatsapp", "wapp", "wa"},
+    "telegram": {"telegram", "tg"},
+    "tg": {"telegram", "tg"},
+    "instagram": {"instagram", "insta", "ig"},
+    "insta": {"instagram", "insta", "ig"},
+    "usa": {"usa", "us"},
+    "us": {"usa", "us"},
+    "1m": {"1m", "1 month", "1month", "one month", "monthly", "30 days", "30d"},
+    "1month": {"1m", "1 month", "1month", "one month", "monthly", "30 days", "30d"},
+    "3m": {"3m", "3 month", "3 months", "3month", "3months"},
+    "6m": {"6m", "6 month", "6 months", "6month", "6months"},
+    "1y": {"1y", "1 year", "1year", "yearly", "annual", "12m", "12 months"},
+    "1year": {"1y", "1 year", "1year", "yearly", "annual", "12m", "12 months"},
+}
+
+# Approximate INR conversion rates used ONLY for cross-currency Low -> High sorting.
+# Cards ALWAYS display the seller's original currency & amount.
+CURRENCY_INFO: dict[str, tuple[str, bool, float]] = {
+    "INR": ("₹", True, 1.0),
+    "USD": ("$", True, USD_TO_INR_RATE),
+    "USDT": ("USDT", False, USD_TO_INR_RATE),
+    "USDC": ("USDC", False, USD_TO_INR_RATE),
+    "EUR": ("€", True, 93.0),
+    "GBP": ("£", True, 109.0),
+    "AED": ("AED", False, 23.4),
+    "SAR": ("SAR", False, 22.9),
+    "QAR": ("QAR", False, 23.6),
+    "KWD": ("KWD", False, 280.0),
+    "OMR": ("OMR", False, 223.0),
+    "BHD": ("BHD", False, 228.0),
+    "PKR": ("PKR", False, 0.31),
+    "BDT": ("৳", True, 0.72),
+    "NPR": ("NPR", False, 0.625),
+    "LKR": ("LKR", False, 0.29),
+    "TRY": ("₺", True, 2.45),
+    "RUB": ("₽", True, 0.90),
+    "UAH": ("₴", True, 2.05),
+    "NGN": ("₦", True, 0.055),
+    "IDR": ("IDR", False, 0.0054),
+    "PHP": ("₱", True, 1.48),
+    "BRL": ("R$", True, 14.8),
+    "CAD": ("CAD", False, 60.5),
+    "AUD": ("AUD", False, 54.0),
+    "SGD": ("SGD", False, 64.0),
+    "MYR": ("MYR", False, 19.4),
+    "THB": ("฿", True, 2.50),
+    "VND": ("₫", True, 0.0034),
+    "JPY": ("¥", True, 0.56),
+    "CNY": ("CNY", False, 11.8),
+    "KRW": ("₩", True, 0.060),
+    "EGP": ("EGP", False, 1.72),
+    "PLN": ("PLN", False, 21.5),
+    "ZAR": ("ZAR", False, 4.6),
+    "MXN": ("MXN", False, 4.2),
+    "STARS": ("⭐", False, 1.60),
+    "TON": ("TON", False, 300.0),
+    "LTC": ("LTC", False, 8000.0),
+    "TRX": ("TRX", False, 20.0),
+    "SOL": ("SOL", False, 15000.0),
+    "BNB": ("BNB", False, 55000.0),
+    "ETH": ("ETH", False, 260000.0),
+    "BTC": ("BTC", False, 8000000.0),
+    "DOGE": ("DOGE", False, 25.0),
+}
+
+SYMBOL_TO_CODE: dict[str, str] = {
+    "₹": "INR", "rs": "INR", "rs.": "INR", "rupee": "INR", "rupees": "INR", "/-": "INR", "inr": "INR",
+    "r$": "BRL", "brl": "BRL", "$": "USD", "usd": "USD", "usdt": "USDT", "usdc": "USDC",
+    "€": "EUR", "eur": "EUR", "£": "GBP", "gbp": "GBP",
+    "৳": "BDT", "bdt": "BDT", "tk": "BDT", "taka": "BDT",
+    "₺": "TRY", "try": "TRY", "tl": "TRY", "₽": "RUB", "rub": "RUB",
+    "₴": "UAH", "uah": "UAH", "₦": "NGN", "ngn": "NGN",
+    "₱": "PHP", "php": "PHP", "฿": "THB", "thb": "THB",
+    "₫": "VND", "vnd": "VND", "¥": "JPY", "jpy": "JPY",
+    "cny": "CNY", "rmb": "CNY", "₩": "KRW", "krw": "KRW",
+    "rp": "IDR", "idr": "IDR", "dhs": "AED", "aed": "AED",
+    "sar": "SAR", "qar": "QAR", "kwd": "KWD", "omr": "OMR", "bhd": "BHD",
+    "pkr": "PKR", "npr": "NPR", "lkr": "LKR", "cad": "CAD", "aud": "AUD",
+    "sgd": "SGD", "myr": "MYR", "rm": "MYR", "egp": "EGP", "pln": "PLN",
+    "zar": "ZAR", "mxn": "MXN",
+    "⭐": "STARS", "🌟": "STARS", "star": "STARS", "stars": "STARS", "xtr": "STARS",
+    "ton": "TON", "ltc": "LTC", "trx": "TRX", "sol": "SOL",
+    "bnb": "BNB", "eth": "ETH", "btc": "BTC", "doge": "DOGE",
+}
+
+_AMT = r"(\d{1,3}(?:,\d{3})+|\d{1,7}(?:\.\d{1,6})?)(k)?"
+
+_SUFFIX_CODES = (
+    r"usdt|usdc|usd|inr|rs\.?|rupees?|pkr|bdt|taka|tk|npr|lkr|eur|gbp|aed|dhs|sar|qar|kwd|omr|bhd|"
+    r"try|tl|rub|uah|ngn|idr|php|brl|cad|aud|sgd|myr|rm|thb|vnd|jpy|cny|rmb|krw|"
+    r"egp|pln|zar|mxn|stars?|xtr|ton|ltc|trx|sol|bnb|eth|btc|doge"
+)
+_PREFIX_CODES = (
+    r"usdt|usdc|usd|inr|pkr|bdt|npr|lkr|eur|gbp|aed|dhs|sar|qar|kwd|omr|bhd|"
+    r"rub|uah|ngn|idr|rp|php|brl|cad|aud|sgd|myr|rm|thb|vnd|jpy|cny|rmb|krw|"
+    r"egp|pln|zar|mxn|xtr|ton|ltc|trx|sol|bnb|eth|btc|doge"
+)
+_SYMBOLS = r"R\$|₹|\$|€|£|৳|₺|₽|₴|₦|₱|฿|₫|¥|₩|⭐|🌟"
+
+SUFFIX_PRICE_RE = re.compile(
+    rf"(?<![a-zA-Z0-9.]){_AMT}\s*(?:({_SYMBOLS}|/-)|({_SUFFIX_CODES})\b)",
+    re.IGNORECASE,
+)
+PREFIX_PRICE_RE = re.compile(
+    rf"(?:({_SYMBOLS})|\b({_PREFIX_CODES})\b)\s*{_AMT}(?![a-zA-Z0-9.])",
+    re.IGNORECASE,
+)
+RS_PREFIX_RE = re.compile(
+    rf"\brs\.?\s*{_AMT}(?!\s*(?:pkr|npr|lkr)\b)(?![a-zA-Z0-9.])",
+    re.IGNORECASE,
+)
+GENERIC_PRICE_RE = re.compile(
+    r"(?:@|price[:\s-]+|rate[:\s-]+)\s*(\d{2,5}(?:\.\d{1,2})?)\b",
+    re.IGNORECASE,
+)
+
+# --- Strict Username Extraction (@mention / t.me link, ignoring emails & reserved paths) ---
+MENTION_RE = re.compile(r"(?<![a-zA-Z0-9._%+-])@([a-zA-Z][a-zA-Z0-9_]{3,31})\b")
+TME_LINK_RE = re.compile(
+    r"(?:https?://)?(?:www\.)?(?:t\.me|telegram\.me)/([a-zA-Z][a-zA-Z0-9_]{3,31})\b",
+    re.IGNORECASE,
+)
+CONTACT_CONTEXT_RE = re.compile(
+    r"(?:dm|pm|inbox|contact|buy|order|msg|ping|seller|owner|deal|here|fast|to)\W{0,8}$",
+    re.IGNORECASE,
+)
+RESERVED_TME_PATHS = {
+    "joinchat", "addstickers", "addemoji", "share", "proxy", "socks",
+    "boost", "addlist", "setlanguage", "login", "iv", "s", "c",
+}
+
+TOKEN_RE = re.compile(r"[a-zA-Z0-9]+")
+# Strips list bullets, emojis & numbered prefixes like "1. " or "2) " WITHOUT stripping "1 Month"
+LEADING_BULLET_RE = re.compile(
+    r"^(?:\s*(?:\d+[.)]\s+|[•●▪▫▸▹➤➢➣➔➜➡\-–—*+#|~`✨🔥⚡💥⭐🌟✅💎🛒📌📍🔹🔸🤖🎬🎵🎨]+\s*))+"
+)
+
+# Words that typically appear on a continuation/plan sub-line under a product header
+SUBLINE_PLAN_RE = re.compile(
+    r"\b(?:\d+\s*(?:m|mo|month|months|y|yr|year|years|d|day|days|w|week|weeks)|"
+    r"monthly|yearly|annual|weekly|lifetime|price|rate|cost|only|just|private|shared|"
+    r"personal|slot|screen|profile|upgrade|renewal|on\s+your\s+mail|own\s+mail|fresh|"
+    r"instant|delivery|warranty|stock|available|working)\b",
+    re.IGNORECASE,
+)
+
+# --- Strict WTB / Buyer & Normal Group Chat Auto-Filter (Hindi, Hinglish & English) ---
+SELLER_SAFE_PHRASES_RE = re.compile(
+    r"(?:"
+    r"\b(?:jisko\s+chah?i?ye|jise\s+chah?i?ye|agar\s+chah?i?ye|kisi\s+ko\s+chah?i?ye|"
+    r"if\s+(?:you|u)\s+(?:need|want)|no\s+(?:\w+\s+)?needed|not\s+needed|"
+    r"dm\s+(?:to|for)\s+(?:buy|order|purchase)|inbox\s+(?:to|for)\s+buy|"
+    r"need\s+(?:bulk\s+)?buyers?|looking\s+for\s+(?:bulk\s+)?buyers?)\b"
+    r"|जिसको\s+चाहिए|जिसे\s+चाहिए|किसी\s+को\s+चाहिए|अगर\s+चाहिए"
+    r")",
+    re.IGNORECASE,
+)
+
+HARD_WTB_RE = re.compile(
+    r"(?:"
+    r"\b(?:wtb|want\s+to\s+buy|looking\s+to\s+buy|wanna\s+buy|"
+    r"need\s+(?:a\s+)?(?:trusted\s+)?(?:seller|dealer|supplier|vendor)|"
+    r"anyone\s+(?:selling|have|has|got|deals?|provides?)|"
+    r"who\s+(?:is\s+selling|sells|has)|"
+    r"koi\b.{0,35}\b(?:sell|bech|de|dila|dilwa)\s*(?:kar\s+raha|raha|sakta|dega|do)?|"
+    r"(?:mujhe|mjhe|merko|mereko|mujhko)\b.{0,45}\b(?:chahiye|chaiye|chahie|chiye|chye|chaheye|lena|leni|lene|do|dila|dilwa))\b"
+    r"|(?:मुझे|मुझको|हमको|मेरेको)\s*.{0,45}(?:चाहिए|चाहिये|लेना\s+है|लेनी\s+है|खरीदना\s+है|दिला\s+दो|दे\s+दो)"
+    r"|(?:किसी\s+के\s+पास|कोई\s+(?:बेच|दे\s+सकता|दिला))"
+    r")",
+    re.IGNORECASE,
+)
+
+HARD_WTS_RE = re.compile(
+    r"(?:"
+    r"\b(?:wts|selling|for\s+sale|on\s+sale|in\s+stock|stock\s+available|available\s+in\s+stock|"
+    r"instant\s+delivery|on\s+your\s+mail|own\s+mail|private\s+account|replacement\s+warranty|"
+    r"full\s+warranty|price\s+list|rate\s+list|dm\s+(?:to|for)\s+(?:buy|order|price|rate)|"
+    r"pm\s+(?:to|for)\s+(?:buy|order|price)|order\s+now|buy\s+now)\b"
+    r"|(?:उपलब्ध\s+है|स्टॉक\s+में|खरीदने\s+के\s+लिए\s+dm|बेच\s+रहा)"
+    r")",
+    re.IGNORECASE,
+)
+
+BUYER_PATTERNS = [
+    re.compile(r"\b(?:wtb|buying|need(?:ing)?|looking\s+for|iso)\b", re.IGNORECASE),
+    re.compile(r"^\s*lf\b", re.IGNORECASE | re.MULTILINE),
+    re.compile(
+        r"\b(?:chahiye|chaiye|chahie|chiye|chye|chaheye|lena\s+hai|leni\s+hai|lene\s+hai|"
+        r"kharidna\s+hai|buy\s+karna|dila\s+do|dilwa\s+do|de\s+do)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?:चाहिए|चाहिये|लेना\s+है|लेनी\s+है|खरीदना\s+है|मिलेगा\s*क्या|मिलेगा|मिल\s+जाएगा|"
+        r"कितने\s+का|रेट\s+क्या|प्राइस\s+क्या|है\s+क्या)",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:anyone\s+(?:selling|have|has|got|deals?)|who\s+(?:is\s+selling|sells|has)|"
+        r"kisi\s*ke\s*pa+s|kisi\s+k\s+pas|koi\b.{0,35}\b(?:sell|bech|dega|dila|de\s+sakta)|"
+        r"milega|milegi|mil\s+jayega|mil\s+sakta|mil\s+skta|hai\s+kya|h\s+kya)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:my\s+budget|budget\s*(?:is|:|-)?\s*(?:₹|rs|\$|€|£|\d)|"
+        r"dm\s+(?:me\s+)?(?:with\s+)?(?:your\s+)?(?:price|rate|offer)|"
+        r"pm\s+me\b|"
+        r"kitne\s+ka\s+(?:hai|milega|padega)|kya\s+(?:rate|price)\s+hai|"
+        r"(?:rate|price)\s+kya\s+hai|(?:rate|price)\s+batao)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(r"\b(?:price|rate|available|stock|hai|h)\s*\?", re.IGNORECASE),
+    re.compile(r"\b(?:i|me)\s+(?:want|need)\b", re.IGNORECASE),
+    re.compile(r"\b(?:mujhe|mjhe|merko|mereko|mujhko)\b", re.IGNORECASE),
+]
+
+SELLER_PATTERNS = [
+    HARD_WTS_RE,
+    re.compile(
+        r"\b(?:available(?!\s*\?)|avail\b(?!\s*\?)|restocked|fresh\s+stock|bulk\s+available|"
+        r"warranty|trusted\s+seller|vouches?|proofs?|escrow\s+accepted|mm\s+accepted|"
+        r"upi\s*/?\s*crypto|payment\s+methods?|cheapest|lowest\s+price|best\s+rate|"
+        r"dm\s+fast|inbox\s+to\s+buy|grab\s+now|limited\s+stock|slot\s+available|"
+        r"shared\s+account|private\s+slot|upgrade\s+available|activation\s+available)\b",
+        re.IGNORECASE,
+    ),
+]
+
+CASUAL_QUESTION_RE = re.compile(
+    r"(?:"
+    r"\b(?:not\s+working|kaam\s+nahi|kam\s+nahi|down\s+hai|ban\s+ho\s+gaya|banned|"
+    r"kaisa\s+hai|kaise\s+(?:use|karu|kare|le)|kyu\s+nahi|error\s+aa\s+raha|"
+    r"issue\s+aa\s+raha|problem\s+hai|help\s+me|pls\s+help|anyone\s+help|"
+    r"scam\s+hai|scammer|fake\s+hai)\b"
+    r"|(?:काम\s+नहीं|कैसे\s+करें|डाउन\s+है|बैन\s+हो\s+गया)"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def is_buyer_message(text: str) -> bool:
+    """Returns True if the message is a buyer / WTB request so it is automatically skipped."""
+    has_explicit_wts = bool(re.search(r"\bwts\b", text, re.IGNORECASE))
+    has_hard_wtb = bool(HARD_WTB_RE.search(text))
+
+    if has_hard_wtb and not has_explicit_wts:
+        return True
+
+    cleaned = SELLER_SAFE_PHRASES_RE.sub(" ", text)
+
+    buyer_hits = sum(1 for pat in BUYER_PATTERNS if pat.search(cleaned))
+    if buyer_hits == 0:
+        return False
+
+    has_hard_wts = bool(HARD_WTS_RE.search(text))
+    seller_hits = sum(1 for pat in SELLER_PATTERNS if pat.search(text))
+
+    if has_hard_wts and seller_hits > buyer_hits:
+        return False
+
+    return buyer_hits >= seller_hits
+
+
+def has_seller_offer_signal(text: str, has_item_price: bool) -> bool:
+    """
+    Ensures normal group banter/questions without any price or seller intent
+    are NEVER shown as deals.
+    """
+    if CASUAL_QUESTION_RE.search(text) and not HARD_WTS_RE.search(text):
+        return False
+
+    if has_item_price:
+        return True
+
+    # Without an explicit price on the item, require a genuine seller signal
+    # and reject short pure-question messages ending with '?'
+    stripped = text.strip()
+    if stripped.endswith("?") and len(stripped) < 120 and not HARD_WTS_RE.search(stripped):
+        return False
+
+    return any(pat.search(text) for pat in SELLER_PATTERNS)
+
+
+def parse_user_query(raw_query: str) -> tuple[str, list[str]]:
+    """
+    Turns rough Hinglish/English input into:
+      1) tg_query: primary keyword for Telegram server search (high recall)
+      2) match_tokens: normalized tokens for service filtering & relevance scoring
+    """
+    cleaned = raw_query.strip().lower()
+    normalized = re.sub(r"\b(\d+)\s*(?:month|months|mo)\b", r"\1m", cleaned)
+    normalized = re.sub(r"\b(\d+)\s*(?:year|years|yr)\b", r"\1y", normalized)
+
+    tokens = TOKEN_RE.findall(normalized)
+    meaningful = [t for t in tokens if t not in STOP_WORDS]
+
+    if not meaningful:
+        meaningful = [t for t in tokens if len(t) > 1]
+
+    if not meaningful:
+        # Fallback for non-ASCII / Unicode-only words (e.g. Hindi keywords)
+        unicode_words = [w for w in re.findall(r"\w+", cleaned) if len(w) >= 2]
+        if not unicode_words:
+            return "", []
+        meaningful = unicode_words
+
+    product_tokens = [
+        t for t in meaningful
+        if not t.isdigit()
+        and t not in DURATION_WORDS
+        and not re.fullmatch(r"\d+[mywd]", t)
+    ]
+
+    specific_product = [t for t in product_tokens if t not in MODIFIER_WORDS]
+    if specific_product:
+        tg_query = specific_product[0]
+    elif product_tokens:
+        tg_query = product_tokens[0]
+    else:
+        tg_query = meaningful[0]
+    return tg_query, meaningful
+
+
+def _token_in_text(lower_text: str, token: str) -> bool:
+    variants = TOKEN_ALIASES.get(token, {token})
+    for v in variants:
+        if len(v) <= 2:
+            if re.search(rf"(?<![a-z0-9]){re.escape(v)}(?![a-z0-9])", lower_text):
+                return True
+        else:
+            if v in lower_text:
+                return True
+    return False
+
+
+def compute_relevance(text: str, match_tokens: list[str]) -> int:
+    lower = text.lower()
+    score = 0
+    for token in match_tokens:
+        if _token_in_text(lower, token):
+            score += 2 if not re.fullmatch(r"\d+[mywd]?", token) else 1
+    return score
+
+
+def _format_amount(value: float, raw_has_k: bool = False) -> str:
+    if raw_has_k and value >= 1000:
+        k_val = value / 1000.0
+        return f"{int(k_val)}k" if k_val.is_integer() else f"{round(k_val, 2)}k"
+    if value >= 1 and value.is_integer():
+        return str(int(value))
+    if value >= 1:
+        return f"{value:.2f}".rstrip("0").rstrip(".")
+    return f"{value:.6f}".rstrip("0").rstrip(".")
+
+
+def _build_price_result(
+    raw_num: str,
+    has_k: bool,
+    raw_token: str,
+    full_text: str,
+    match_end: int,
+) -> Optional[tuple[str, float]]:
+    code = SYMBOL_TO_CODE.get(raw_token.lower())
+    if not code or code not in CURRENCY_INFO:
+        return None
+
+    try:
+        value = float(raw_num.replace(",", ""))
+    except ValueError:
+        return None
+
+    if has_k:
+        value *= 1000.0
+    if value <= 0:
+        return None
+
+    if code == "STARS" and raw_token.lower() in ("star", "stars"):
+        trailing = full_text[match_end : match_end + 20].lower()
+        if value <= 5 or re.match(r"^\s*(?:rating|review|seller|vouch|service)", trailing):
+            return None
+
+    label, is_prefix, inr_rate = CURRENCY_INFO[code]
+    inr_equiv = value * inr_rate
+
+    if inr_equiv < 1.0 or inr_equiv > 500000.0:
+        return None
+
+    amt_str = _format_amount(value, raw_has_k=has_k)
+    display = f"{label}{amt_str}" if is_prefix else f"{amt_str} {label}"
+    return display, inr_equiv
+
+
+def extract_price(text: str) -> tuple[Optional[str], Optional[float]]:
+    """
+    Detects price in ANY supported fiat/crypto/Stars currency.
+    Returns (display_text_in_original_currency, normalized_inr_sort_value).
+    """
+    candidates: list[tuple[int, int, str, float]] = []
+
+    for m in SUFFIX_PRICE_RE.finditer(text):
+        token = m.group(3) or m.group(4)
+        res = _build_price_result(m.group(1), bool(m.group(2)), token, text, m.end())
+        if res:
+            candidates.append((0, m.start(), res[0], res[1]))
+
+    for m in PREFIX_PRICE_RE.finditer(text):
+        token = m.group(1) or m.group(2)
+        res = _build_price_result(m.group(3), bool(m.group(4)), token, text, m.end())
+        if res:
+            candidates.append((0, m.start(), res[0], res[1]))
+
+    if candidates:
+        candidates.sort(key=lambda item: (item[0], item[1]))
+        _, _, display, sort_val = candidates[0]
+        return display, sort_val
+
+    for m in RS_PREFIX_RE.finditer(text):
+        res = _build_price_result(m.group(1), bool(m.group(2)), "rs", text, m.end())
+        if res:
+            return res
+
+    for m in GENERIC_PRICE_RE.finditer(text):
+        try:
+            value = float(m.group(1))
+        except ValueError:
+            continue
+        if value <= 0 or value > 50000 or (2020 <= value <= 2035):
+            continue
+        return f"₹{_format_amount(value)}", value
+
+    return None, None
+
+
+def extract_username_from_text(text: str) -> Optional[str]:
+    """
+    Extracts seller's @username or t.me/username mentioned in the message text.
+    Prioritizes usernames near contact cues ('DM @user') and non-bot handles.
+    """
+    candidates: list[tuple[int, int, int, str]] = []
+
+    for m in MENTION_RE.finditer(text):
+        uname = m.group(1)
+        prefix = text[max(0, m.start() - 25) : m.start()]
+        has_contact_cue = 0 if CONTACT_CONTEXT_RE.search(prefix) else 1
+        is_bot_handle = 1 if uname.lower().endswith("bot") else 0
+        candidates.append((has_contact_cue, is_bot_handle, m.start(), uname))
+
+    for m in TME_LINK_RE.finditer(text):
+        uname = m.group(1)
+        if uname.lower() in RESERVED_TME_PATHS:
+            continue
+        prefix = text[max(0, m.start() - 25) : m.start()]
+        has_contact_cue = 0 if CONTACT_CONTEXT_RE.search(prefix) else 1
+        is_bot_handle = 1 if uname.lower().endswith("bot") else 0
+        candidates.append((has_contact_cue, is_bot_handle, m.start(), uname))
+
+    if not candidates:
+        return None
+
+    candidates.sort(key=lambda item: (item[0], item[1], item[2]))
+    return candidates[0][3]
+
+
+def resolve_seller_username(msg: Message, text: str) -> Optional[str]:
+    """
+    Strict username resolution order:
+      1. Mentioned @username / t.me link inside message text
+      2. Sender profile username (from_user.username or sender_chat.username)
+      3. None -> caller MUST ignore/skip this listing
+    """
+    text_uname = extract_username_from_text(text)
+    if text_uname:
+        return text_uname
+
+    if getattr(msg, "from_user", None) and getattr(msg.from_user, "username", None):
+        return msg.from_user.username
+
+    if getattr(msg, "sender_chat", None) and getattr(msg.sender_chat, "username", None):
+        return msg.sender_chat.username
+
+    return None
+
+
+def _clean_line_text(line: str) -> str:
+    cleaned = LEADING_BULLET_RE.sub("", line).strip()
+    cleaned = re.sub(r"\s+", " ", cleaned)
+    return cleaned or line.strip()
+
+
+def clean_snippet(text: str, max_len: int = 140) -> str:
+    compact = re.sub(r"\s+", " ", text).strip()
+    return compact if len(compact) <= max_len else compact[: max_len - 1].rstrip() + "…"
+
+
+def _split_into_service_segments(text: str) -> list[str]:
+    """
+    Splits a post into logical service lines.
+    Also splits single-line pipe menus like 'Netflix ₹140 | ChatGPT ₹250 | Canva ₹99'
+    ONLY when 2+ segments on that line carry separate prices.
+    """
+    segments: list[str] = []
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if "|" in line:
+            parts = [p.strip() for p in line.split("|") if p.strip()]
+            priced_parts = sum(1 for p in parts if extract_price(p)[0] is not None)
+            if len(parts) >= 2 and priced_parts >= 2:
+                segments.extend(parts)
+                continue
+        segments.append(line)
+    return segments
+
+
+def _is_continuation_subline(line: str) -> bool:
+    """
+    Detects whether a line following a product header (e.g. '🤖 ChatGPT Plus')
+    is a plan/price sub-line ('1 Month - ₹250', 'Price: $3') rather than another product.
+    """
+    price_disp, _ = extract_price(line)
+    if price_disp is None:
+        return False
+    if SUBLINE_PLAN_RE.search(line):
+        return True
+    alpha_words = re.findall(r"[a-zA-Z]+", line)
+    return len(alpha_words) <= 2
+
+
+def extract_matching_service(
+    text: str,
+    match_tokens: list[str],
+) -> Optional[tuple[str, Optional[str], Optional[float], int]]:
+    """
+    Filters multi-service seller posts to extract ONLY the item(s) the user searched for,
+    along with that specific item's price (so prices from other services in the same post
+    never leak into the result or break Low->High sorting).
+
+    Returns (filtered_snippet, price_text, price_value, relevance_score) or None if no real match.
+    """
+    if not match_tokens:
+        return None
+
+    segments = _split_into_service_segments(text)
+    if not segments:
+        return None
+
+    core_tokens = [
+        t for t in match_tokens
+        if not t.isdigit()
+        and t not in DURATION_WORDS
+        and not re.fullmatch(r"\d+[mywd]", t)
+    ]
+    specific_core = [t for t in core_tokens if t not in MODIFIER_WORDS]
+    modifier_core = [t for t in core_tokens if t in MODIFIER_WORDS]
+    primary_token = specific_core[0] if specific_core else (core_tokens[0] if core_tokens else match_tokens[0])
+    duration_tokens = [t for t in match_tokens if re.fullmatch(r"\d+[mywd]", t)]
+
+    full_lower = text.lower()
+    # Every modifier token (e.g. "usa") must appear somewhere in the post
+    if modifier_core and not all(_token_in_text(full_lower, mt) for mt in modifier_core):
+        return None
+
+    # Every specific product token (e.g. "whatsapp") must appear in the matched segment
+    required_seg_tokens = specific_core if specific_core else [primary_token]
+    matched_indices = [
+        idx for idx, seg in enumerate(segments)
+        if all(_token_in_text(seg.lower(), rt) for rt in required_seg_tokens)
+    ]
+    if not matched_indices:
+        return None
+
+    candidates: list[tuple[int, float, str, Optional[str], Optional[float]]] = []
+
+    for idx in matched_indices:
+        seg = segments[idx]
+        p_disp, p_val = extract_price(seg)
+
+        if p_disp is not None and p_val is not None:
+            clean_item = _clean_line_text(seg)
+            rel = compute_relevance(clean_item, match_tokens)
+            candidates.append((rel, p_val, clean_item, p_disp, p_val))
+            continue
+
+        # No price on this line: check following continuation/plan sub-lines under this heading
+        sublines: list[tuple[int, float, str, str, float]] = []
+        for look_idx in range(idx + 1, min(len(segments), idx + 5)):
+            nxt = segments[look_idx]
+            nxt_lower = nxt.lower()
+            if _token_in_text(nxt_lower, primary_token) and extract_price(nxt)[0] is None:
+                break
+            if _is_continuation_subline(nxt):
+                sp_disp, sp_val = extract_price(nxt)
+                if sp_disp is not None and sp_val is not None:
+                    dur_hit = sum(1 for dt in duration_tokens if _token_in_text(nxt_lower, dt))
+                    sublines.append((dur_hit, sp_val, _clean_line_text(nxt), sp_disp, sp_val))
+            else:
+                if extract_price(nxt)[0] is None and SUBLINE_PLAN_RE.search(nxt) and len(nxt) <= 45:
+                    continue
+                break
+
+        if sublines:
+            sublines.sort(key=lambda item: (-item[0], item[1]))
+            _, _, best_sub, sp_disp, sp_val = sublines[0]
+            combined = f"{_clean_line_text(seg)} — {best_sub}"
+            rel = compute_relevance(combined, match_tokens)
+            candidates.append((rel, sp_val, combined, sp_disp, sp_val))
+        else:
+            clean_item = _clean_line_text(seg)
+            rel = compute_relevance(clean_item, match_tokens)
+            candidates.append((rel, float("inf"), clean_item, None, None))
+
+    if not candidates:
+        return None
+
+    candidates.sort(key=lambda item: (-item[0], 0 if item[3] is not None else 1, item[1]))
+    best_rel, _, best_text, best_price_disp, best_price_val = candidates[0]
+
+    return clean_snippet(best_text, max_len=130), best_price_disp, best_price_val, best_rel
+
+
+def _text_fingerprint(text: str) -> str:
+    normalized = re.sub(r"[^a-z0-9]+", "", text.lower())
+    return hashlib.sha1(normalized[:180].encode("utf-8")).hexdigest()
+
+
+def deduplicate_and_rank(listings: list[Listing]) -> list[Listing]:
+    """
+    Keeps only 1 newest post per seller/username/copy-pasted offer,
+    then automatically sorts strictly Low-to-High by normalized price (unpriced at bottom).
+    """
+    listings.sort(key=lambda item: item.posted_at, reverse=True)
+
+    seen_sellers: set[int] = set()
+    seen_usernames: set[str] = set()
+    seen_fingerprints: set[str] = set()
+    unique: list[Listing] = []
+
+    for item in listings:
+        fp = _text_fingerprint(item.snippet)
+        uname_key = item.username.lower()
+
+        if uname_key in seen_usernames:
+            continue
+        if item.seller_id > 0 and item.seller_id in seen_sellers:
+            continue
+        if fp in seen_fingerprints:
+            continue
+
+        seen_usernames.add(uname_key)
+        if item.seller_id > 0:
+            seen_sellers.add(item.seller_id)
+        seen_fingerprints.add(fp)
+        unique.append(item)
+
+    unique.sort(
+        key=lambda x: (
+            0 if x.price_value is not None else 1,
+            x.price_value if x.price_value is not None else float("inf"),
+            -x.relevance_score,
+            -x.posted_at.timestamp(),
+        )
+    )
+    return unique
+
+
+# =============================================================================
+# 4. MULTI-SESSION WORKER POOL
+# =============================================================================
+
+
+class WorkerPool:
+    """Manages multiple Pyrogram userbot sessions and runs concurrent <=12h searches."""
+
+    def __init__(self) -> None:
+        self._clients: list[Client] = []
+        self._assigned_chats: dict[int, list[tuple[int, str]]] = {}
+        self._sync_lock = asyncio.Lock()
+
+    @property
+    def active_sessions(self) -> int:
+        return len(self._clients)
+
+    @property
+    def total_indexed_groups(self) -> int:
+        return sum(len(chats) for chats in self._assigned_chats.values())
+
+    async def start(self) -> None:
+        for idx, session_str in enumerate(SESSION_STRINGS, start=1):
+            client = Client(
+                name=f"worker_{idx}",
+                api_id=API_ID,
+                api_hash=API_HASH,
+                session_string=session_str,
+                in_memory=True,
+                no_updates=True,
+            )
+            try:
+                await client.start()
+                me = await client.get_me()
+                self._clients.append(client)
+                logger.info("Worker #%d started: %s (ID: %s)", idx, me.first_name, me.id)
+            except Exception as exc:
+                logger.error("Failed starting worker #%d: %s", idx, exc)
+
+        if not self._clients:
+            raise RuntimeError("No worker sessions could be started. Check SESSION_STRINGS.")
+
+        await self.sync_groups()
+
+    async def stop(self) -> None:
+        for client in self._clients:
+            try:
+                await client.stop()
+            except Exception:
+                pass
+        self._clients.clear()
+        self._assigned_chats.clear()
+
+    async def sync_groups(self) -> int:
+        """
+        Indexes ALL unique groups & channels across all assistant sessions so none are scanned twice.
+        Uses atomic swap under a lock so active searches never see a partially synced state.
+        """
+        async with self._sync_lock:
+            new_assigned: dict[int, list[tuple[int, str]]] = {
+                i: [] for i in range(len(self._clients))
+            }
+            claimed_ids: set[int] = set()
+            target_filter = set(TARGET_GROUPS)
+            target_unames = {str(g).lower() for g in TARGET_GROUPS}
+
+            for idx, client in enumerate(self._clients):
+                try:
+                    async for dialog in client.get_dialogs():
+                        chat = dialog.chat
+                        if chat.type not in (ChatType.GROUP, ChatType.SUPERGROUP, ChatType.CHANNEL):
+                            continue
+                        if target_filter:
+                            uname = (chat.username or "").lower()
+                            if chat.id not in target_filter and uname not in target_unames:
+                                continue
+                        if chat.id in claimed_ids:
+                            continue
+                        claimed_ids.add(chat.id)
+                        new_assigned[idx].append((chat.id, chat.title or "Unknown Group"))
+                except Exception as exc:
+                    logger.warning("Dialog sync failed for worker #%d: %s", idx + 1, exc)
+
+            self._assigned_chats = new_assigned
+            logger.info(
+                "Indexed %d unique chats across %d active sessions.",
+                self.total_indexed_groups,
+                self.active_sessions,
+            )
+            return self.total_indexed_groups
+
+    async def search_all(self, raw_query: str) -> tuple[str, list[Listing]]:
+        tg_query, match_tokens = parse_user_query(raw_query)
+        if not tg_query or not match_tokens:
+            return "", []
+
+        cutoff = datetime.now(timezone.utc) - timedelta(hours=LOOKBACK_HOURS)
+
+        tasks = [
+            self._search_worker(idx, client, tg_query, match_tokens, cutoff)
+            for idx, client in enumerate(self._clients)
+        ]
+        nested = await asyncio.gather(*tasks, return_exceptions=True)
+
+        collected: list[Listing] = []
+        for batch in nested:
+            if isinstance(batch, list):
+                collected.extend(batch)
+            elif isinstance(batch, Exception):
+                logger.warning("Worker search error: %s", batch)
+
+        return tg_query, deduplicate_and_rank(collected)
+
+    async def _search_worker(
+        self,
+        worker_idx: int,
+        client: Client,
+        tg_query: str,
+        match_tokens: list[str],
+        cutoff: datetime,
+    ) -> list[Listing]:
+        chats = list(self._assigned_chats.get(worker_idx, []))
+        if not chats:
+            return []
+
+        sem = asyncio.Semaphore(MAX_CONCURRENT_CHATS)
+
+        async def scan(chat_id: int, title: str) -> list[Listing]:
+            async with sem:
+                return await self._scan_single_chat(
+                    client, chat_id, title, tg_query, match_tokens, cutoff
+                )
+
+        results = await asyncio.gather(*(scan(cid, title) for cid, title in chats))
+        return [item for batch in results for item in batch]
+
+    async def _scan_single_chat(
+        self,
+        client: Client,
+        chat_id: int,
+        chat_title: str,
+        tg_query: str,
+        match_tokens: list[str],
+        cutoff: datetime,
+    ) -> list[Listing]:
+        found: list[Listing] = []
+        try:
+            async for msg in client.search_messages(chat_id=chat_id, query=tg_query, limit=30):
+                if not msg.date:
+                    continue
+                msg_dt = msg.date.astimezone(timezone.utc)
+                if msg_dt < cutoff:
+                    break
+                listing = self._to_listing(msg, chat_title, match_tokens, msg_dt)
+                if listing:
+                    found.append(listing)
+        except FloodWait as fw:
+            if fw.value <= 5:
+                await asyncio.sleep(fw.value)
+            else:
+                logger.warning("Skipping chat %s due to FloodWait (%ss).", chat_id, fw.value)
+        except RPCError as exc:
+            logger.debug("RPCError in chat %s: %s", chat_id, exc)
+        except Exception as exc:
+            logger.debug("Error scanning chat %s: %s", chat_id, exc)
+        return found
+
+    @staticmethod
+    def _to_listing(
+        msg: Message,
+        chat_title: str,
+        match_tokens: list[str],
+        msg_dt: datetime,
+    ) -> Optional[Listing]:
+        text = (msg.text or msg.caption or "").strip()
+        if not text or text.startswith("/") or len(text) < 8:
+            return None
+        if msg.from_user and msg.from_user.is_bot:
+            return None
+
+        # 1. Skip WTB / Buyer requests (Hindi, Hinglish & English) automatically
+        if is_buyer_message(text):
+            return None
+
+        # 2. Strict username check: text mention first -> profile fallback -> ignore if none
+        username = resolve_seller_username(msg, text)
+        if not username:
+            return None
+
+        # 3. Multi-service filter: extract ONLY the requested service line & its exact price
+        extracted = extract_matching_service(text, match_tokens)
+        if not extracted:
+            return None
+        filtered_snippet, price_text, price_value, relevance = extracted
+
+        # 4. Reject normal group chats / banter / questions that carry neither a price nor seller intent
+        if not has_seller_offer_signal(text, has_item_price=price_text is not None):
+            return None
+
+        seller_id = 0
+        seller_name = "Seller"
+
+        if msg.from_user:
+            seller_id = msg.from_user.id
+            full_name = " ".join(
+                p for p in (msg.from_user.first_name, msg.from_user.last_name) if p
+            ).strip()
+            seller_name = full_name or f"@{username}"
+        elif msg.sender_chat:
+            seller_id = msg.sender_chat.id
+            seller_name = msg.sender_chat.title or f"@{username}"
+
+        try:
+            message_link = msg.link or None
+        except Exception:
+            message_link = None
+
+        return Listing(
+            seller_id=seller_id,
+            seller_name=seller_name,
+            username=username,
+            price_text=price_text,
+            price_value=price_value,
+            snippet=filtered_snippet,
+            raw_text=text,
+            group_title=chat_title,
+            message_link=message_link,
+            posted_at=msg_dt,
+            relevance_score=relevance,
+        )
+
+
+# =============================================================================
+# 5. CLEAN, SIMPLE & MODERN TELEGRAM HTML UI (<pre> + <blockquote>)
+# =============================================================================
+
+
+CUSTOM_EMOJI_IDS: dict[str, str] = {
+    "bolt": "6120713986078937328",
+    "info": "6028435952299413210",
+    "book": "5233497454963370945",
+    "home": "5326006424839407935",
+    "search": "5431420628978641216",
+    "user": "5830183642055317610",
+    "signal": "6120520167089771101",
+    "chat": "5244933196230972438",
+    "box": "5208583436305976378",
+    "clock": "5983150113483134607",
+    "arrow_r": "6120393512799178325",
+    "refresh": "5350641313572202027",
+    "trash": "5879937509579820068",
+    "warn": "5994742986129281025",
+    "shield": "5215669479509335000",
+    "check": "6123129707614441341",
+    "price": "6041905768603586641",
+    "sad": "5389038097860144794",
+}
+
+
+def _e(key: str, fallback: str) -> str:
+    eid = CUSTOM_EMOJI_IDS.get(key)
+    if not eid:
+        return fallback
+    return f'<tg-emoji emoji-id="{eid}">{fallback}</tg-emoji>'
+
+_TG_EMOJI_TAG_RE = re.compile(r'<tg-emoji emoji-id="(\d+)">(.*?)</tg-emoji>', re.DOTALL)
+
+
+def _utf16_len(s: str) -> int:
+    return len(s.encode("utf-16-le")) // 2
+
+
+def _extract_custom_emoji_entities(html_text: str) -> tuple[str, list[tuple[int, int, int]]]:
+    """
+    Replaces <tg-emoji emoji-id="...">fallback</tg-emoji> with fallback and returns
+    (cleaned_html, [(custom_emoji_id, start_in_plain, length_in_plain), ...]).
+    Note: Exact offsets are computed after Pyrogram parses HTML into plain text.
+    """
+    # Keep tags for a two-pass check; simpler: tag with placeholders or strip after measuring.
+    spans: list[tuple[int, int, str]] = []
+    out = []
+    last = 0
+    for m in _TG_EMOJI_TAG_RE.finditer(html_text):
+        out.append(html_text[last:m.start()])
+        eid = int(m.group(1))
+        fallback = m.group(2)
+        token = f"__CE_{eid}__"
+        out.append(token)
+        spans.append((eid, token, fallback))
+        last = m.end()
+    out.append(html_text[last:])
+    return "".join(out), spans
+
+
+
+def _time_ago(dt: datetime) -> str:
+    delta = max(0, int((datetime.now(timezone.utc) - dt.astimezone(timezone.utc)).total_seconds()))
+    if delta < 10:
+        return "just now"
+    if delta < 60:
+        return f"{delta}s ago"
+    mins = delta // 60
+    if mins < 60:
+        return f"{mins}m ago"
+    hrs, rem = divmod(mins, 60)
+    return f"{hrs}h {rem}m ago" if rem else f"{hrs}h ago"
+
+
+def _support_button() -> InlineKeyboardButton:
+    if SUPPORT_GROUP_URL and re.match(r"^https?://", SUPPORT_GROUP_URL, re.IGNORECASE):
+        return InlineKeyboardButton("💬 Support Group", url=SUPPORT_GROUP_URL)
+    return InlineKeyboardButton("💬 Support Group", callback_data="ui:support")
+
+
+def format_welcome(active_sessions: int = 0, total_groups: int = 0) -> tuple[str, InlineKeyboardMarkup]:
+    brand = html.escape(BOT_BRAND_NAME)
+    text = (
+        f"<b>{_e('bolt', '⚡')} {brand}</b>\n"
+        "<blockquote>Live marketplace rate scanner — lowest prices on top, spam filtered out.</blockquote>\n\n"
+        "<pre>QUICK SEARCH\n"
+        "Type any product or plan name:\n"
+        "──────────────────────────\n"
+        "▸ ChatGPT Plus 1m\n"
+        "▸ Netflix 4K\n"
+        "▸ Canva Pro 1y\n"
+        "▸ USA WhatsApp</pre>"
+    )
+    keyboard = InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("ℹ️ About", callback_data="ui:about"),
+                InlineKeyboardButton("📖 Guide", callback_data="ui:guide"),
+            ],
+            [_support_button()],
+        ]
+    )
+    return text, keyboard
+
+
+def format_about(active_sessions: int = 0, total_groups: int = 0) -> tuple[str, InlineKeyboardMarkup]:
+    brand = html.escape(BOT_BRAND_NAME)
+    text = (
+        f"<b>{_e('info', 'ℹ️')} About {brand}</b>\n"
+        "<blockquote>Real-time deal discovery built for speed, accuracy, and clean rates.</blockquote>\n\n"
+        "<pre>ENGINE SPECS\n"
+        "──────────────────────────\n"
+        "▸ Exact item &amp; price extraction\n"
+        "▸ Buyer &amp; banter auto-filter\n"
+        "▸ Priced offers ranked Low → High\n"
+        "▸ Direct @seller contact only</pre>"
+    )
+    keyboard = InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("🏠 Home", callback_data="ui:home"),
+                InlineKeyboardButton("📖 Guide", callback_data="ui:guide"),
+            ],
+            [_support_button()],
+        ]
+    )
+    return text, keyboard
+
+
+def format_guide() -> tuple[str, InlineKeyboardMarkup]:
+    text = (
+        f"<b>{_e('book', '📖')} Search Guide</b>\n"
+        "<blockquote>Get the sharpest rates in 3 quick steps.</blockquote>\n\n"
+        "<pre>HOW TO USE\n"
+        "──────────────────────────\n"
+        "1. Send a keyword (e.g. ChatGPT 1m)\n"
+        "2. Compare sorted seller rates\n"
+        "3. Tap @username to deal directly\n\n"
+        "PRO TIPS\n"
+        "──────────────────────────\n"
+        "▸ Keep queries short (Netflix, Canva)\n"
+        "▸ Add duration for exact plans (1m, 1y)</pre>"
+    )
+    keyboard = InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("🏠 Home", callback_data="ui:home"),
+                InlineKeyboardButton("ℹ️ About", callback_data="ui:about"),
+            ],
+            [_support_button()],
+        ]
+    )
+    return text, keyboard
+
+
+def format_support() -> tuple[str, InlineKeyboardMarkup]:
+    brand = html.escape(BOT_BRAND_NAME)
+    text = (
+        f"<b>{_e('chat', '💬')} {brand} Support</b>\n"
+        "<blockquote>Need help, want to report a listing, or request a feature?</blockquote>\n\n"
+        "<pre>SUPPORT CHECKLIST\n"
+        "──────────────────────────\n"
+        "▸ Share your search keyword clearly\n"
+        "▸ Attach a screenshot for fast fixes</pre>"
+    )
+    rows = [
+        [
+            InlineKeyboardButton("🏠 Home", callback_data="ui:home"),
+            InlineKeyboardButton("📖 Guide", callback_data="ui:guide"),
+        ]
+    ]
+    if SUPPORT_GROUP_URL and re.match(r"^https?://", SUPPORT_GROUP_URL, re.IGNORECASE):
+        rows.insert(0, [InlineKeyboardButton("💬 Join Support Group", url=SUPPORT_GROUP_URL)])
+    return text, InlineKeyboardMarkup(rows)
+
+
+def format_searching(query: str, total_groups: int = 0) -> str:
+    safe_q = html.escape(clean_snippet(query, max_len=60))
+    return (
+        f"<b>{_e('search', '🔍')} Searching Deals...</b>\n"
+        f"<pre>Query : {safe_q}</pre>"
+    )
+
+
+def format_no_results(query: str) -> tuple[str, InlineKeyboardMarkup]:
+    safe_q = html.escape(clean_snippet(query, max_len=60))
+    text = (
+        f"<b>{_e('sad', '😕')} No Deals Found</b>\n"
+        f"<pre>Query : {safe_q}\n"
+        "Tip   : Try a shorter keyword</pre>"
+    )
+    keyboard = InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("🏠 Home", callback_data="ui:home"),
+                InlineKeyboardButton("📖 Guide", callback_data="ui:guide"),
+            ]
+        ]
+    )
+    return text, keyboard
+
+
+def _format_card(index: int, item: Listing) -> str:
+    safe_name = html.escape(clean_snippet(item.seller_name, max_len=40))
+    safe_uname = html.escape(item.username)
+    safe_snippet = html.escape(clean_snippet(item.snippet, max_len=130))
+    price_badge = (
+        f"{_e('price', '💰')} <b>{html.escape(item.price_text)}</b>"
+        if item.price_text
+        else f"{_e('chat', '💬')} <i>DM for Price</i>"
+    )
+
+    contact = f"<a href='https://t.me/{safe_uname}'>@{safe_uname}</a>"
+    uid_part = f" • <code>{item.seller_id}</code>" if item.seller_id > 0 else ""
+
+    return (
+        f"<b>{index}. {safe_name}</b> • {price_badge}\n"
+        f"<blockquote>"
+        f"{_e('user', '👤')} {contact}{uid_part}\n"
+        f"{_e('box', '📦')} {safe_snippet}\n"
+        f"{_e('clock', '🕒')} {_time_ago(item.posted_at)}"
+        f"</blockquote>"
+    )
+
+
+def format_results_page(session: SearchSession, page: int) -> tuple[str, InlineKeyboardMarkup]:
+    total = len(session.listings)
+    total_pages = max(1, math.ceil(total / RESULTS_PER_PAGE))
+    page = max(1, min(page, total_pages))
+
+    start = (page - 1) * RESULTS_PER_PAGE
+    chunk = session.listings[start : start + RESULTS_PER_PAGE]
+
+    safe_q = html.escape(clean_snippet(session.query, max_len=60))
+    ttl_mins = max(1, CACHE_TTL_SECONDS // 60)
+
+    header = (
+        f"<b>{_e('bolt', '⚡')} Deals • {safe_q}</b>\n"
+        f"<pre>Sellers : {total} | Sort : Low → High | Page {page}/{total_pages}</pre>\n"
+    )
+    footer = ""
+
+    # Guard against Telegram's 4096-character HTML message limit
+    card_parts: list[str] = []
+    running_len = len(header) + len(footer)
+    for i, item in enumerate(chunk):
+        card = _format_card(start + i + 1, item)
+        if running_len + len(card) + 2 > 3950 and card_parts:
+            break
+        card_parts.append(card)
+        running_len += len(card) + 2
+
+    cards = "\n".join(card_parts)
+
+    nav_row: list[InlineKeyboardButton] = []
+    if page > 1:
+        nav_row.append(InlineKeyboardButton("⬅️ Prev", callback_data=f"pg:{session.search_id}:{page - 1}"))
+    nav_row.append(InlineKeyboardButton(f"{page} / {total_pages}", callback_data="noop"))
+    if page < total_pages:
+        nav_row.append(InlineKeyboardButton("Next ➡️", callback_data=f"pg:{session.search_id}:{page + 1}"))
+
+    action_row = [
+        InlineKeyboardButton("🔄 Refresh", callback_data=f"rf:{session.search_id}"),
+        InlineKeyboardButton("🏠 Home", callback_data="ui:home"),
+        InlineKeyboardButton("🗑️ Close", callback_data=f"cl:{session.search_id}"),
+    ]
+
+    buttons = [nav_row, action_row] if total_pages > 1 else [action_row]
+    return header + cards + footer, InlineKeyboardMarkup(buttons)
+
+
+# =============================================================================
+# 6. MAIN BOT HANDLERS & SAFE NAVIGATION FALLBACKS
+# =============================================================================
+
+
+
+def _utf16_len(s: str) -> int:
+    return len(s.encode("utf-16-le")) // 2
+
+
+
+def _to_sendable_entity(be: object, offset_shift: int = 0) -> MessageEntity | None:
+    etype = getattr(be, "type", None)
+    if etype is None:
+        return None
+    offset = int(getattr(be, "offset", 0)) + offset_shift
+    length = int(getattr(be, "length", 0))
+    kwargs: dict[str, object] = {}
+    for attr in ("url", "user", "language", "custom_emoji_id"):
+        val = getattr(be, attr, None)
+        if val is not None:
+            kwargs[attr] = val
+    ent = MessageEntity(type=etype, offset=offset, length=length, **kwargs)
+    return ent
+
+
+async def _build_html_and_entities(
+    client: Client,
+    html_text: str,
+) -> tuple[str, list[MessageEntity]]:
+    import re as _re
+
+    raw_chunks = _re.split(
+        r'(<tg-emoji emoji-id="\d+">.*?</tg-emoji>)',
+        html_text,
+        flags=_re.DOTALL,
+    )
+    entities: list[MessageEntity] = []
+    parts: list[str] = []
+    cur_u16 = 0
+
+    for ch in raw_chunks:
+        if not ch:
+            continue
+        m = _re.fullmatch(
+            r'<tg-emoji emoji-id="(\d+)">(.*?)</tg-emoji>',
+            ch,
+            flags=_re.DOTALL,
+        )
+        if m:
+            eid = int(m.group(1))
+            fb = m.group(2)
+            fb_len = _utf16_len(fb)
+            entities.append(
+                MessageEntity(
+                    type=MessageEntityType.CUSTOM_EMOJI,
+                    offset=cur_u16,
+                    length=fb_len,
+                    custom_emoji_id=eid,
+                )
+            )
+            parts.append(fb)
+            cur_u16 += fb_len
+        else:
+            try:
+                parsed = await client.parser.parse(ch, ParseMode.HTML)
+                txt = (
+                    parsed.get("message", "")
+                    if isinstance(parsed, dict)
+                    else getattr(parsed, "message", "")
+                )
+                ents = (
+                    parsed.get("entities")
+                    if isinstance(parsed, dict)
+                    else getattr(parsed, "entities", None)
+                ) or []
+                for be in ents:
+                    safe_ent = _to_sendable_entity(be, offset_shift=cur_u16)
+                    if safe_ent is not None:
+                        entities.append(safe_ent)
+                parts.append(txt)
+                cur_u16 += _utf16_len(txt)
+            except Exception:
+                clean_txt = _re.sub(r"<[^>]+>", "", ch)
+                parts.append(clean_txt)
+                cur_u16 += _utf16_len(clean_txt)
+
+    return "".join(parts), entities
+
+
+class _BotApiSentMessage:
+    def __init__(self, client: Client, chat_id: int, message_id: int, text: str = ""):
+        self._client = client
+        self.id = message_id
+        self.chat = type("_Chat", (), {"id": chat_id})()
+        self.text = text
+        self.caption = None
+        self.photo = None
+
+    async def delete(self):
+        return await _bot_api_call("deleteMessage", {"chat_id": self.chat.id, "message_id": self.id})
+
+
+async def _send_rich_html(
+    client: Client,
+    chat_id: int,
+    html_text: str,
+    reply_to_message_id: int | None = None,
+    reply_markup: InlineKeyboardMarkup | None = None,
+    disable_preview: bool = True,
+) -> Message:
+    payload: dict = {
+        "chat_id": chat_id,
+        "text": html_text,
+        "parse_mode": "HTML",
+        "disable_web_page_preview": disable_preview,
+    }
+    if reply_to_message_id:
+        payload["reply_parameters"] = {"message_id": reply_to_message_id}
+    kb_payload = _markup_to_bot_api(reply_markup)
+    if kb_payload:
+        payload["reply_markup"] = kb_payload
+
+    res = await _bot_api_call("sendMessage", payload)
+    if res and res.get("message_id"):
+        return _BotApiSentMessage(client, chat_id, int(res["message_id"]), html_text)
+
+    plain_text, entities = await _build_html_and_entities(client, html_text)
+    entities = [e for e in (_to_sendable_entity(x) for x in entities) if e is not None]
+    return await client.send_message(
+        chat_id=chat_id,
+        text=plain_text,
+        entities=entities,
+        reply_to_message_id=reply_to_message_id,
+        reply_markup=reply_markup,
+        disable_web_page_preview=disable_preview,
+    )
+
+
+async def _send_rich_photo(
+    client: Client,
+    chat_id: int,
+    photo: str,
+    caption_html: str,
+    reply_to_message_id: int | None = None,
+    reply_markup: InlineKeyboardMarkup | None = None,
+) -> Message:
+    plain_caption, entities = await _build_html_and_entities(client, caption_html)
+    if len(plain_caption) <= 1024:
+        return await client.send_photo(
+            chat_id=chat_id,
+            photo=photo,
+            caption=plain_caption,
+            caption_entities=entities,
+            reply_to_message_id=reply_to_message_id,
+            reply_markup=reply_markup,
+        )
+    await client.send_photo(chat_id=chat_id, photo=photo, reply_to_message_id=reply_to_message_id)
+    return await _send_rich_html(
+        client,
+        chat_id,
+        caption_html,
+        reply_to_message_id=reply_to_message_id,
+        reply_markup=reply_markup,
+    )
+
+
+
+import asyncio as _asyncio
+import json as _json
+import os as _os
+import urllib.request as _urllib_request
+
+
+import http.client as _http_client
+import threading as _threading
+
+_BOT_API_LOCK = _threading.Lock()
+_BOT_API_CONN: _http_client.HTTPSConnection | None = None
+
+
+def _bot_api_call_sync(method: str, payload: dict) -> dict | None:
+    global _BOT_API_CONN
+    token = _os.getenv("BOT_TOKEN", "").strip()
+    if not token:
+        return None
+    path = f"/bot{token}/{method}"
+    body = _json.dumps(payload).encode("utf-8")
+    headers = {
+        "Content-Type": "application/json",
+        "Connection": "keep-alive",
+    }
+    with _BOT_API_LOCK:
+        for attempt in range(2):
+            try:
+                if _BOT_API_CONN is None:
+                    _BOT_API_CONN = _http_client.HTTPSConnection("api.telegram.org", timeout=10)
+                _BOT_API_CONN.request("POST", path, body=body, headers=headers)
+                resp = _BOT_API_CONN.getresponse()
+                raw = resp.read()
+                data = _json.loads(raw.decode("utf-8"))
+                if not data.get("ok"):
+                    logger.warning("Bot API %s failed: %s", method, data)
+                    return None
+                return data.get("result")
+            except Exception as exc:
+                try:
+                    if _BOT_API_CONN is not None:
+                        _BOT_API_CONN.close()
+                except Exception:
+                    pass
+                _BOT_API_CONN = None
+                if attempt == 1:
+                    logger.warning("Bot API %s exception: %s", method, exc)
+                    return None
+
+
+async def _bot_api_call(method: str, payload: dict) -> dict | None:
+    return await _asyncio.to_thread(_bot_api_call_sync, method, payload)
+
+
+def _markup_to_bot_api(reply_markup) -> dict | None:
+    if not reply_markup:
+        return None
+    if isinstance(reply_markup, dict):
+        return reply_markup
+    rows = getattr(reply_markup, "inline_keyboard", None)
+    if not rows:
+        return None
+    kb = []
+    for row in rows:
+        out_row = []
+        for btn in row:
+            item = {"text": btn.text}
+            if getattr(btn, "callback_data", None) is not None:
+                cb = btn.callback_data
+                item["callback_data"] = cb.decode("utf-8") if isinstance(cb, bytes) else str(cb)
+            elif getattr(btn, "url", None) is not None:
+                item["url"] = btn.url
+            elif getattr(btn, "switch_inline_query", None) is not None:
+                item["switch_inline_query"] = btn.switch_inline_query
+            elif getattr(btn, "switch_inline_query_current_chat", None) is not None:
+                item["switch_inline_query_current_chat"] = btn.switch_inline_query_current_chat
+            out_row.append(item)
+        if out_row:
+            kb.append(out_row)
+    return {"inline_keyboard": kb} if kb else None
+
+
+async def _safe_edit_or_reply(
+    msg: Optional[Message],
+    text: str,
+    reply_markup: Optional[InlineKeyboardMarkup] = None,
+) -> None:
+    if msg and "<tg-emoji" in text:
+        has_media = bool(getattr(msg, "media", None) or getattr(msg, "photo", None))
+        kb_payload = _markup_to_bot_api(reply_markup)
+        if has_media and len(text) <= 1024:
+            res = await _bot_api_call(
+                "editMessageCaption",
+                {
+                    "chat_id": msg.chat.id,
+                    "message_id": msg.id,
+                    "caption": text,
+                    "parse_mode": "HTML",
+                    **({"reply_markup": kb_payload} if kb_payload else {}),
+                },
+            )
+            if res is not None:
+                return
+        elif not has_media:
+            res = await _bot_api_call(
+                "editMessageText",
+                {
+                    "chat_id": msg.chat.id,
+                    "message_id": msg.id,
+                    "text": text,
+                    "parse_mode": "HTML",
+                    "disable_web_page_preview": True,
+                    **({"reply_markup": kb_payload} if kb_payload else {}),
+                },
+            )
+            if res is not None:
+                return
+
+    """
+    Safely updates text or media-caption messages; falls back to sending a new
+    text message if editing fails (e.g., photo message caption > 1024 chars or stale message).
+    """
+    if not msg:
+        return
+
+    has_media = bool(getattr(msg, "media", None) or getattr(msg, "photo", None))
+
+    if has_media:
+        if len(text) <= 1024:
+            try:
+                await msg.edit_caption(
+                    caption=text,
+                    reply_markup=reply_markup,
+                    parse_mode=ParseMode.HTML,
+                )
+                return
+            except MessageNotModified:
+                return
+            except RPCError:
+                pass
+        try:
+            await msg.reply_text(
+                text,
+                reply_markup=reply_markup,
+                parse_mode=ParseMode.HTML,
+                disable_web_page_preview=True,
+            )
+        except RPCError:
+            pass
+        return
+
+    try:
+        await msg.edit_text(
+            text,
+            reply_markup=reply_markup,
+            parse_mode=ParseMode.HTML,
+            disable_web_page_preview=True,
+        )
+    except MessageNotModified:
+        return
+    except RPCError:
+        try:
+            await msg.reply_text(
+                text,
+                reply_markup=reply_markup,
+                parse_mode=ParseMode.HTML,
+                disable_web_page_preview=True,
+            )
+        except RPCError:
+            pass
+
+
+def register_handlers(bot: Client, pool: WorkerPool, cache: EphemeralCache) -> None:
+    user_last_search: dict[int, float] = {}
+
+    def _is_admin(user_id: int) -> bool:
+        # Strict default-deny: if ADMIN_IDS is empty, admin commands stay disabled
+        return bool(ADMIN_IDS) and user_id in ADMIN_IDS
+
+    def _check_cooldown(user_id: int) -> float:
+        now = time.monotonic()
+        if len(user_last_search) > 5000:
+            cutoff_ts = now - max(USER_COOLDOWN_SECONDS * 2, 60)
+            stale = [uid for uid, ts in user_last_search.items() if ts < cutoff_ts]
+            for uid in stale:
+                user_last_search.pop(uid, None)
+        wait_left = USER_COOLDOWN_SECONDS - (now - user_last_search.get(user_id, 0.0))
+        if wait_left > 0:
+            return wait_left
+        user_last_search[user_id] = now
+        return 0.0
+
+    async def _run_search(target_msg: Message, user_id: int, raw_query: str) -> None:
+        tg_query, match_tokens = parse_user_query(raw_query)
+        if not tg_query or not match_tokens:
+            await target_msg.reply_text(
+                "<blockquote>Thoda clear product ya service ka naam likho (e.g. <code>ChatGPT 1m</code>).</blockquote>",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+
+        wait_left = _check_cooldown(user_id)
+        if wait_left > 0:
+            await target_msg.reply_text(
+                f"<blockquote>⏳ Thoda ruk jao — <b>{int(wait_left) + 1}s</b> baad dubara search karo.</blockquote>",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+
+        status_msg = await target_msg.reply_text(
+            format_searching(raw_query, pool.total_indexed_groups),
+            parse_mode=ParseMode.HTML,
+            disable_web_page_preview=True,
+        )
+
+        try:
+            _, listings = await pool.search_all(raw_query)
+        except Exception as exc:
+            logger.error("Search failed for query %r: %s", raw_query, exc)
+            _, home_kb = format_welcome(pool.active_sessions, pool.total_indexed_groups)
+            await _safe_edit_or_reply(
+                status_msg,
+                f"<b>{_e('warn', '⚠️')} Search temporarily failed.</b>\n"
+                "<blockquote>Thodi der baad dubara try karo.</blockquote>",
+                reply_markup=home_kb,
+            )
+            return
+
+        if not listings:
+            no_res_text, no_res_kb = format_no_results(raw_query)
+            await _safe_edit_or_reply(status_msg, no_res_text, reply_markup=no_res_kb)
+            return
+
+        session = cache.put(user_id=user_id, query=raw_query, listings=listings)
+        text, keyboard = format_results_page(session, page=1)
+        await _safe_edit_or_reply(status_msg, text, reply_markup=keyboard)
+
+    @bot.on_message(filters.private & filters.incoming & ~filters.me & filters.command("start"))
+    async def start_cmd(_: Client, message: Message) -> None:
+        text, keyboard = format_welcome(pool.active_sessions, pool.total_indexed_groups)
+        if START_IMAGE and os.path.isfile(START_IMAGE):
+            try:
+                await _send_rich_photo(
+                    message._client,
+                    message.chat.id,
+                    START_IMAGE,
+                    text,
+                    reply_to_message_id=message.id,
+                    reply_markup=keyboard,
+                )
+                return
+            except RPCError as exc:
+                logger.warning("Failed sending START_IMAGE banner: %s", exc)
+        await _send_rich_html(
+            message._client,
+            message.chat.id,
+            text,
+            reply_to_message_id=message.id,
+            reply_markup=keyboard,
+        )
+
+    @bot.on_message(filters.private & filters.incoming & ~filters.me & filters.command("about"))
+    async def about_cmd(_: Client, message: Message) -> None:
+        text, keyboard = format_about(pool.active_sessions, pool.total_indexed_groups)
+        await _send_rich_html(
+            message._client,
+            message.chat.id,
+            text,
+            reply_to_message_id=message.id,
+            reply_markup=keyboard,
+        )
+
+    @bot.on_message(filters.private & filters.incoming & ~filters.me & filters.command("help"))
+    async def help_cmd(_: Client, message: Message) -> None:
+        text, keyboard = format_guide()
+        await _send_rich_html(
+            message._client,
+            message.chat.id,
+            text,
+            reply_to_message_id=message.id,
+            reply_markup=keyboard,
+        )
+
+    @bot.on_message(filters.private & filters.incoming & ~filters.me & filters.command("status"))
+    async def status_cmd(_: Client, message: Message) -> None:
+        if not message.from_user or not _is_admin(message.from_user.id):
+            return
+        await message.reply_text(
+            f"<b>{_e('signal', '📡')} System Status</b>\n"
+            "<pre>"
+            f"Active Sessions : {pool.active_sessions}\n"
+            f"Indexed Chats   : {pool.total_indexed_groups}\n"
+            f"RAM Cache Items : {cache.active_count}\n"
+            f"Lookback Window : {LOOKBACK_HOURS}h (max {MAX_LOOKBACK_HOURS}h)\n"
+            f"Auto-Clean TTL  : {CACHE_TTL_SECONDS}s"
+            "</pre>\n"
+            f"<blockquote>{_e('shield', '🛡️')} Exact Item Filter • Buyer/Banter Auto-Skip • Verified @username • Low→High Sort</blockquote>",
+            parse_mode=ParseMode.HTML,
+        )
+
+    @bot.on_message(filters.private & filters.incoming & ~filters.me & filters.command("sync"))
+    async def sync_cmd(_: Client, message: Message) -> None:
+        if not message.from_user or not _is_admin(message.from_user.id):
+            return
+        wait = await message.reply_text(
+            f"<blockquote>{_e('refresh', '🔄')} Syncing groups & channels across all sessions...</blockquote>",
+            parse_mode=ParseMode.HTML,
+        )
+        count = await pool.sync_groups()
+        await _safe_edit_or_reply(
+            wait,
+            f"<b>{_e('check', '✅')} Sync Complete</b>\n<pre>Indexed Chats : {count}\nSessions      : {pool.active_sessions}</pre>",
+        )
+
+    @bot.on_message(
+        filters.private
+        & filters.incoming
+        & ~filters.me
+        & filters.text
+        & ~filters.command(["start", "about", "help", "status", "sync"])
+    )
+    async def text_search(_: Client, message: Message) -> None:
+        if not message.from_user or message.from_user.is_bot or not message.text:
+            return
+        query = message.text.strip()
+        if len(query) < 2:
+            await message.reply_text(
+                "<blockquote>Thoda clear keyword likho (at least 2 characters).</blockquote>",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+        await _run_search(message, message.from_user.id, query)
+
+    @bot.on_callback_query()
+    async def callback_router(_: Client, cb: CallbackQuery) -> None:
+        data = cb.data or ""
+        if data == "noop":
+            await cb.answer()
+            return
+
+        if data.startswith("ui:"):
+            screen = data.split(":", 1)[1]
+            if screen == "home":
+                text, keyboard = format_welcome(pool.active_sessions, pool.total_indexed_groups)
+            elif screen == "about":
+                text, keyboard = format_about(pool.active_sessions, pool.total_indexed_groups)
+            elif screen == "guide":
+                text, keyboard = format_guide()
+            elif screen == "support":
+                text, keyboard = format_support()
+            else:
+                text, keyboard = format_welcome(pool.active_sessions, pool.total_indexed_groups)
+            await _asyncio.gather(
+                cb.answer(),
+                _safe_edit_or_reply(cb.message, text, reply_markup=keyboard),
+                return_exceptions=True,
+            )
+            return
+
+        parts = data.split(":")
+        action = parts[0]
+        search_id = parts[1] if len(parts) > 1 else ""
+
+        if action == "cl":
+            existing = cache.get(search_id)
+            if existing and cb.from_user and cb.from_user.id != existing.user_id:
+                await cb.answer("Ye tumhara search result nahi hai.", show_alert=True)
+                return
+            cache.delete(search_id)
+            await cb.answer("Cleared!")
+            if cb.message:
+                try:
+                    await cb.message.delete()
+                except RPCError:
+                    text, kb = format_welcome(pool.active_sessions, pool.total_indexed_groups)
+                    await _safe_edit_or_reply(cb.message, text, reply_markup=kb)
+            return
+
+        if action not in ("pg", "rf"):
+            # Safe Home fallback for any unknown or legacy callback buttons
+            text, keyboard = format_welcome(pool.active_sessions, pool.total_indexed_groups)
+            await _safe_edit_or_reply(cb.message, text, reply_markup=keyboard)
+            await cb.answer("Returned to Home.")
+            return
+
+        session = cache.get(search_id)
+        if not session:
+            text, keyboard = format_welcome(pool.active_sessions, pool.total_indexed_groups)
+            await _safe_edit_or_reply(cb.message, text, reply_markup=keyboard)
+            await cb.answer(
+                "⌛ Cache auto-cleared. Home par aa gaye — naya search bhejo!",
+                show_alert=True,
+            )
+            return
+
+        if cb.from_user and cb.from_user.id != session.user_id:
+            await cb.answer("Ye tumhara search result nahi hai.", show_alert=True)
+            return
+
+        if action == "pg":
+            if len(parts) < 3 or not parts[2].lstrip("-").isdigit():
+                await cb.answer("Invalid page.", show_alert=False)
+                return
+            page = int(parts[2])
+            text, keyboard = format_results_page(session, page=page)
+            await _asyncio.gather(
+                cb.answer(),
+                _safe_edit_or_reply(cb.message, text, reply_markup=keyboard),
+                return_exceptions=True,
+            )
+            return
+
+        if action == "rf":
+            if cb.from_user:
+                wait_left = _check_cooldown(cb.from_user.id)
+                if wait_left > 0:
+                    await cb.answer(
+                        f"⏳ {int(wait_left) + 1}s baad refresh karo.",
+                        show_alert=False,
+                    )
+                    return
+
+            await cb.answer("🔄 Fetching fresh live offers...")
+            try:
+                _, listings = await pool.search_all(session.query)
+            except Exception as exc:
+                logger.error("Refresh failed for query %r: %s", session.query, exc)
+                text, kb = format_welcome(pool.active_sessions, pool.total_indexed_groups)
+                await _safe_edit_or_reply(cb.message, text, reply_markup=kb)
+                return
+
+            cache.delete(search_id)
+            if not listings:
+                no_res_text, no_res_kb = format_no_results(session.query)
+                await _safe_edit_or_reply(cb.message, no_res_text, reply_markup=no_res_kb)
+                return
+
+            fresh = cache.put(user_id=session.user_id, query=session.query, listings=listings)
+            text, keyboard = format_results_page(fresh, page=1)
+            await _safe_edit_or_reply(cb.message, text, reply_markup=keyboard)
+
+
+def _validate_config() -> None:
+    missing = []
+    if not API_ID:
+        missing.append("API_ID")
+    if not API_HASH:
+        missing.append("API_HASH")
+    if not BOT_TOKEN:
+        missing.append("BOT_TOKEN")
+    if not SESSION_STRINGS:
+        missing.append("SESSION_STRINGS")
+    if missing:
+        raise ValueError(f"Missing required config in .env or script: {', '.join(missing)}")
+
+
+async def main() -> None:
+    _validate_config()
+    cache = EphemeralCache(ttl_seconds=CACHE_TTL_SECONDS)
+    pool = WorkerPool()
+
+    bot = Client(
+        name="main_deal_finder_bot",
+        api_id=API_ID,
+        api_hash=API_HASH,
+        bot_token=BOT_TOKEN,
+        in_memory=True,
+    )
+    register_handlers(bot, pool, cache)
+
+    logger.info("Starting userbot worker pool...")
+    await pool.start()
+
+    logger.info("Starting main bot...")
+    await bot.start()
+    cache.start_cleanup_loop(interval_seconds=30)
+
+    me = await bot.get_me()
+    logger.info("Scout Rate is live as @%s (ID: %s)", me.username, me.id)
+
+    try:
+        await idle()
+    finally:
+        logger.info("Shutting down cleanly...")
+        await cache.stop_cleanup_loop()
+        await bot.stop()
+        await pool.stop()
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
