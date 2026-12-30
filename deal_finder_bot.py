@@ -399,6 +399,31 @@ TOKEN_ALIASES: dict[str, set[str]] = {
     "1year": {"1y", "1 year", "1year", "yearly", "annual", "12m", "12 months"},
 }
 
+# Expanded marketplace shorthands & singular/plural alias groups
+_EXTRA_ALIAS_GROUPS: list[set[str]] = [
+    {"whatsapp", "wapp", "wa", "wp"},
+    {"telegram", "tg", "tele"},
+    {"instagram", "insta", "ig"},
+    {"account", "accounts", "acc", "accs", "acct", "accts", "id", "ids"},
+    {"ban", "bans", "banning", "removal", "removals", "takedown", "takedowns"},
+    {"unban", "unbans", "recovery", "recoveries", "recover"},
+    {"tiktok", "tt"},
+    {"facebook", "fb"},
+    {"discord", "dc"},
+    {"snapchat", "snap"},
+    {"twitter", "twt"},
+    {"gmail", "mail", "email"},
+    {"aged", "old"},
+    {"fresh", "new"},
+]
+for _grp in _EXTRA_ALIAS_GROUPS:
+    _merged = set(_grp)
+    for _tok in _grp:
+        if _tok in TOKEN_ALIASES:
+            _merged |= TOKEN_ALIASES[_tok]
+    for _tok in _merged:
+        TOKEN_ALIASES[_tok] = set(_merged)
+
 # Approximate INR conversion rates used ONLY for cross-currency Low -> High sorting.
 # Cards ALWAYS display the seller's original currency & amount.
 CURRENCY_INFO: dict[str, tuple[str, bool, float]] = {
@@ -757,7 +782,12 @@ def parse_user_query(raw_query: str) -> tuple[str, list[str]]:
 
 
 def _token_in_text(lower_text: str, token: str) -> bool:
-    variants = TOKEN_ALIASES.get(token, {token})
+    variants = set(TOKEN_ALIASES.get(token) or {token})
+    if len(token) >= 4 and token.endswith('s') and not token.endswith('ss'):
+        stem = token[:-1]
+        variants.add(stem)
+        if stem in TOKEN_ALIASES:
+            variants |= TOKEN_ALIASES[stem]
     for v in variants:
         if len(v) <= 4 or " " in v:
             if re.search(rf"(?<![a-z0-9]){re.escape(v)}(?![a-z0-9])", lower_text):
@@ -1585,10 +1615,12 @@ def _call_ai_endpoint_sync(
 ) -> tuple[Optional[set[int]], dict[str, str], dict]:
     url = f"{api_base_url.rstrip('/')}/chat/completions"
     system_prompt = (
-        "You are a strict marketplace deal filter. Given a user search query and candidate Telegram posts, "
-        "return ONLY valid JSON: {\"keep_ids\": [list of integer ids]}. "
-        "Keep ONLY genuine seller offers selling the requested item. "
-        "Reject buyers (WTB/need/want/asking price), scam reports, past-tense chatter, or unrelated products."
+        "You are a strict marketplace search filter classifying Telegram posts. "
+        "Given a search query and candidate posts, return ONLY valid JSON: {\"keep_ids\": [list of integer ids]}. "
+        "Keep ONLY genuine seller offers matching the requested product OR service "
+        "(including accounts, subscriptions, panels, ban/removal or unban/recovery services when that matches the query). "
+        "Reject buyers (WTB/need/want/LF/buying), scam warnings, casual chatter, or mismatched services "
+        "(e.g. reject an unban/ban-removal service if the query asks to buy accounts, and reject accounts if the query asks for bans/removals)."
     )
     user_payload = json.dumps({"query": query, "candidates": items_payload}, ensure_ascii=False)
     body = json.dumps(
@@ -1641,6 +1673,39 @@ def _call_ai_judge_sync(query: str, items_payload: list[dict]) -> Optional[set[i
     return keep_ids
 
 
+def _rank_listings_for_query(query: str, listings: list[Listing]) -> list[Listing]:
+    q_low = (query or "").lower()
+    q_tokens = set(re.findall(r"[a-z0-9]+", q_low))
+    wants_ban_svc = bool(q_tokens & {"ban", "bans", "removal", "removals", "takedown", "takedowns", "unban", "recover", "recovery"})
+    wants_acc = bool(q_tokens & {"account", "accounts", "acc", "accs", "id", "ids"})
+
+    svc_noise = (
+        "shielding", "protect your account", "growth", "boost your account",
+        "takedown", "taked0wn", "copyright", "usdt", "exchange", "long-term cooperation",
+        "rupees for sale", "dirty funds", "mailer", "panel-as-a-service",
+    )
+    acc_pos = ("acc", "account", "aged", "fresh", "wts", "selling", "stock", "verified", "2fa", "tdata", "session")
+    ban_pos = ("ban", "removal", "removals", "takedown", "unban", "recovery", "recover", "shadow")
+
+    def _key(item: Listing) -> tuple[int, int, float]:
+        txt = f"{item.snippet} {item.raw_text}".lower()
+        bias = 0
+        if any(k in txt for k in svc_noise) and not wants_ban_svc:
+            bias += 30
+        if wants_acc and not wants_ban_svc:
+            if any(k in txt for k in ("unban", "recovery", "recover", "removal", "takedown", "shadow ban", "suspended")):
+                bias += 20
+            if any(k in txt for k in acc_pos):
+                bias -= 15
+        if wants_ban_svc:
+            if any(k in txt for k in ban_pos):
+                bias -= 15
+        ts = item.posted_at.timestamp() if getattr(item, "posted_at", None) else 0.0
+        return (bias, -int(getattr(item, "relevance_score", 0) or 0), -ts)
+
+    return sorted(listings, key=_key)
+
+
 async def _ai_judge_listings(query: str, listings: list[Listing]) -> list[Listing]:
     if not (AI_FILTER_ENABLED and AI_API_KEY and listings):
         return listings
@@ -1649,8 +1714,9 @@ async def _ai_judge_listings(query: str, listings: list[Listing]) -> list[Listin
     if not targets:
         return listings
 
-    head = listings[:AI_MAX_CANDIDATES]
-    tail = listings[AI_MAX_CANDIDATES:]
+    ranked = _rank_listings_for_query(query, listings)
+    head = ranked[:AI_MAX_CANDIDATES]
+    tail = ranked[AI_MAX_CANDIDATES:]
     payload = [
         {
             "id": i,
