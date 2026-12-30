@@ -1456,12 +1456,33 @@ def format_results_page(session: SearchSession, page: int) -> tuple[str, InlineK
 
     action_row = [
         InlineKeyboardButton("🔄 Refresh", callback_data=f"rf:{session.search_id}"),
-        InlineKeyboardButton("🏠 Home", callback_data="ui:home"),
-        InlineKeyboardButton("🗑️ Close", callback_data=f"cl:{session.search_id}"),
+        InlineKeyboardButton("📜 Terms & Services", callback_data=f"tos:{session.search_id}:{page}"),
     ]
 
     buttons = [nav_row, action_row] if total_pages > 1 else [action_row]
     return header + cards + footer, InlineKeyboardMarkup(buttons)
+
+
+def format_terms(search_id: str | None = None, page: int = 1) -> tuple[str, InlineKeyboardMarkup]:
+    brand = html.escape(BOT_BRAND_NAME)
+    text = (
+        f"<b>⚖️ {brand} — Terms &amp; Disclaimer</b>\n"
+        "<blockquote>Please read carefully before making any deal.</blockquote>\n\n"
+        "<b>1. Platform Role</b>\n"
+        f"• {brand} is strictly an automated search tool designed to help users discover deals and compare rates faster.\n"
+        "• We do not sell any products, nor do we verify, guarantee, or endorse any listed seller.\n\n"
+        "<b>2. Scam &amp; Loss Disclaimer</b>\n"
+        f"• {brand} and its team are not responsible or liable for any scam, fraud, financial loss, or dispute arising from a deal with any seller found through this bot.\n\n"
+        "<b>3. Safe Trading Rule</b>\n"
+        "• Always verify the seller independently and use a <b>Trusted Escrow / Middleman</b> before sending any payment.\n\n"
+        "<b>4. User Declaration</b>\n"
+        f"• By contacting or transacting with any seller found via {brand}, you acknowledge and agree that you are doing so entirely at your own risk and responsibility."
+    )
+    btn = (
+        InlineKeyboardButton("⬅️ Back to Results", callback_data=f"pg:{search_id}:{page}")
+        if search_id else InlineKeyboardButton("🏠 Home", callback_data="ui:home")
+    )
+    return text, InlineKeyboardMarkup([[btn]])
 
 
 # =============================================================================
@@ -1969,6 +1990,18 @@ def register_handlers(bot: Client, pool: WorkerPool, cache: EphemeralCache) -> N
         data = cb.data or ""
         if data == "noop":
             await cb.answer()
+            return
+
+        if data.startswith("tos:"):
+            parts = data.split(":")
+            sid = parts[1] if len(parts) > 1 else ""
+            pg = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 1
+            text, keyboard = format_terms(search_id=sid, page=max(1, pg))
+            await asyncio.gather(
+                cb.answer(),
+                _safe_edit_or_reply(cb.message, text, reply_markup=keyboard),
+                return_exceptions=True,
+            )
             return
 
         if data.startswith("ui:"):
