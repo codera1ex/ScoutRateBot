@@ -1708,6 +1708,24 @@ def _rank_listings_for_query(query: str, listings: list[Listing]) -> list[Listin
 
 
 
+
+def _sort_listings_by_price_and_plan(items: list, query: str = "") -> list:
+    q_durs = set(re.findall(r"\b\d+[mywd]\b", (query or "").lower()))
+    def _plan_rank(it) -> int:
+        if not q_durs:
+            return 1
+        txt = f"{getattr(it, 'snippet', '')} {getattr(it, 'price_text', '')}".lower()
+        return 0 if any(d in txt for d in q_durs) else 1
+    return sorted(
+        items,
+        key=lambda it: (
+            0 if getattr(it, 'price_value', None) is not None else 1,
+            getattr(it, 'price_value', None) if getattr(it, 'price_value', None) is not None else float('inf'),
+            _plan_rank(it),
+            -getattr(it, 'posted_at').timestamp() if getattr(it, 'posted_at', None) else 0.0,
+        ),
+    )
+
 def _apply_ai_fallback(head: list, tail: list, keep_ids: set) -> list:
     kept = [item for i, item in enumerate(head) if i in keep_ids]
     if kept:
@@ -2776,10 +2794,90 @@ def format_no_results(query: str) -> tuple[str, InlineKeyboardMarkup]:
     return text, keyboard
 
 
+
+# --- SMART_SNIPPET_HELPER ---
+_NOISE_LINE_RE = re.compile(
+    r"^(?:holiday deals?|best deals?|quality\s*[•|·-]\s*reliability|fast delivery|trusted deals|bulk available|dm for price|fix your deal|stop posting your own promo)[\s!emoji\W]*$",
+    re.I,
+)
+_CRYPTO_EXCHANGE_RE = re.compile(
+    r"\b(hong kong|wecoin|वीकॉइन|usdt|currency exchange|क्रिएट कार्ड|क्रेडिट कार्ड पुनर्भुगतान|stop posting your own promo)\b",
+    re.I,
+)
+_SIGNAL_LINE_RE = re.compile(
+    r"(\$\s*\d|₹\s*\d|€\s*\d|\b(unban|recover|takedown|removal|ban|account|channel|username|proxy|rdp|boost|escrow|tat|min|hour|day|month|year|flat|starting at|price)\b)",
+    re.I,
+)
+
+def _is_crypto_or_promo_spam(text: str) -> bool:
+    if not text:
+        return False
+    return bool(_CRYPTO_EXCHANGE_RE.search(text))
+
+def _extract_best_snippet(
+    raw_text: str,
+    fallback: str = "",
+    max_len: int = 165,
+    preferred_price: str = "",
+) -> str:
+    if not raw_text:
+        return (fallback or "").strip()[:max_len]
+    lines = [re.sub(r"\s+", " ", ln).strip() for ln in raw_text.splitlines()]
+    lines = [ln for ln in lines if ln and not re.fullmatch(r"[\W_]+", ln)]
+    if not lines:
+        return (fallback or "").strip()[:max_len]
+
+    pref_digits = re.sub(r"[^\d.]", "", preferred_price or "")
+    topic_line = ""
+    price_line = ""
+    pref_price_line = ""
+    scored = []
+
+    for i, ln in enumerate(lines):
+        if _NOISE_LINE_RE.search(ln):
+            continue
+        has_price = bool(re.search(r"(\$\s*\d|₹\s*\d|€\s*\d|\b\d+\s*(?:usd|usdt|inr|rs|k)\b|pricing|starting at|flat\s*\$)", ln, re.I))
+        has_topic = bool(re.search(r"\b(unban|recover|takedown|removal|ban|account|meta|ad|page|ig|instagram|facebook|fb|tiktok|tg|telegram|channel|username|proxy|rdp|boost|escrow|tat)\b", ln, re.I))
+        if has_topic and not topic_line:
+            topic_line = ln
+        if pref_digits and has_price and pref_digits in re.sub(r"[,]", "", ln) and not pref_price_line:
+            pref_price_line = ln
+        if has_price and not price_line:
+            price_line = ln
+
+        score = (4 if has_topic else 0) + (3 if has_price else 0) - i * 0.15
+        scored.append((score, i, ln))
+
+    chosen_price = pref_price_line or price_line
+    if topic_line and chosen_price and topic_line != chosen_price:
+        combined = f"{topic_line} · {chosen_price}"
+    elif chosen_price:
+        combined = chosen_price
+    elif scored:
+        scored.sort(key=lambda x: (-x[0], x[1]))
+        combined = scored[0][2]
+    else:
+        combined = (fallback or lines[0]).strip()
+
+    combined = re.sub(r"\s+", " ", combined).strip()
+    if len(combined) > max_len:
+        combined = combined[: max_len - 1].rstrip() + "…"
+    return combined
+
 def _format_card(index: int, item: Listing) -> str:
+    if not item.price_text and getattr(item, 'raw_text', None):
+        _p_disp, _p_val = extract_price(item.raw_text)
+        if _p_disp:
+            item.price_text = _p_disp
+            item.price_value = _p_val
+    smart_snippet = _extract_best_snippet(
+        getattr(item, 'raw_text', '') or '',
+        getattr(item, 'snippet', '') or '',
+        preferred_price=item.price_text or '',
+    )
     safe_name = html.escape(clean_snippet(item.seller_name, max_len=40))
     safe_uname = html.escape(item.username)
-    safe_snippet = html.escape(clean_snippet(item.snippet, max_len=130))
+    safe_snippet = html.escape(clean_snippet(smart_snippet, max_len=175))
     price_badge = (
         f"{_e('price', '💰')} <b>{html.escape(item.price_text)}</b>"
         if item.price_text
@@ -2798,12 +2896,18 @@ def _format_card(index: int, item: Listing) -> str:
         f"</blockquote>"
     )
 
-
 def format_results_page(session: SearchSession, page: int) -> tuple[str, InlineKeyboardMarkup]:
     total = len(session.listings)
     total_pages = max(1, math.ceil(total / RESULTS_PER_PAGE))
     page = max(1, min(page, total_pages))
 
+    for _it in session.listings:
+        if not _it.price_text and getattr(_it, 'raw_text', None):
+            _pd, _pv = extract_price(_it.raw_text)
+            if _pd:
+                _it.price_text = _pd
+                _it.price_value = _pv
+    session.listings = _sort_listings_by_price_and_plan(session.listings, session.query)
     start = (page - 1) * RESULTS_PER_PAGE
     chunk = session.listings[start : start + RESULTS_PER_PAGE]
 
