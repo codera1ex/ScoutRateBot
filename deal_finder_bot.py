@@ -3640,6 +3640,30 @@ _BOT_API_LOCK = _threading.Lock()
 _BOT_API_CONN: _http_client.HTTPSConnection | None = None
 
 
+class _SearchAdmissionController:
+    """Bounded per-user admission & cancellation-safe cleanup (C07)."""
+
+    def __init__(self, max_inflight_per_user: int = 1) -> None:
+        self._max = max(1, int(max_inflight_per_user))
+        self._inflight: dict[int, int] = {}
+
+    def try_acquire(self, user_id: int) -> bool:
+        cur = self._inflight.get(user_id, 0)
+        if cur >= self._max:
+            return False
+        self._inflight[user_id] = cur + 1
+        return True
+
+    def release(self, user_id: int) -> None:
+        cur = self._inflight.get(user_id, 0)
+        if cur <= 1:
+            self._inflight.pop(user_id, None)
+        else:
+            self._inflight[user_id] = cur - 1
+
+
+_SEARCH_ADMISSION = _SearchAdmissionController(max_inflight_per_user=1)
+
 def _extract_retry_after_seconds(detail: object) -> Optional[float]:
     if not detail:
         return None
@@ -3675,7 +3699,11 @@ def _bot_api_call_sync(method: str, payload: dict) -> dict | None:
                 raw = resp.read()
                 data = _json.loads(raw.decode("utf-8"))
                 if not data.get("ok"):
-                    logger.warning("Bot API %s failed: %s", method, data)
+                    retry_after = _extract_retry_after_seconds(data)
+                    if retry_after is not None:
+                        logger.warning("Bot API %s rate-limited (retry_after=%.1fs); no blind resend.", method, retry_after)
+                    else:
+                        logger.warning("Bot API %s failed: %s", method, data)
                     return None
                 return data.get("result")
             except Exception as exc:
