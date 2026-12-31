@@ -3682,18 +3682,115 @@ def register_handlers(bot: Client, pool: WorkerPool, cache: EphemeralCache) -> N
             await _safe_edit_or_reply(cb.message, text, reply_markup=keyboard)
 
 
+_VALID_BOOL_VALUES = {"1", "0", "true", "false", "yes", "no", "on", "off"}
+
+
+def validate_config_env(env: Optional[dict[str, str]] = None) -> None:
+    """Fail-closed config & admin validator. Raises ValueError with setting-specific errors."""
+    source = os.environ if env is None else env
+    errors: list[str] = []
+
+    def _get(name: str) -> str:
+        return (source.get(name) or "").strip()
+
+    # 1. Required credentials
+    raw_api_id = _get("API_ID")
+    if not raw_api_id:
+        errors.append("API_ID: required positive integer is missing")
+    elif not re.fullmatch(r"\d+", raw_api_id) or int(raw_api_id) <= 0:
+        errors.append(f"API_ID: must be a positive integer (got {raw_api_id!r})")
+
+    if not _get("API_HASH"):
+        errors.append("API_HASH: required non-empty string is missing")
+
+    raw_token = _get("BOT_TOKEN")
+    if not raw_token:
+        errors.append("BOT_TOKEN: required bot token is missing")
+    elif ":" not in raw_token:
+        errors.append("BOT_TOKEN: invalid format (expected '<id>:<secret>')")
+
+    raw_sessions = _get("SESSION_STRINGS")
+    sessions = [s.strip() for s in raw_sessions.split(",") if s.strip()]
+    if not sessions:
+        errors.append("SESSION_STRINGS: at least one Pyrogram session string is required")
+
+    # 2. Admin IDs (#6: empty allowed = default-deny; if provided, every entry must be a positive int)
+    raw_admins = _get("ADMIN_IDS")
+    if raw_admins:
+        for item in raw_admins.split(","):
+            s = item.strip()
+            if not s:
+                continue
+            if not re.fullmatch(r"\d+", s) or int(s) <= 0:
+                errors.append(f"ADMIN_IDS: invalid user ID {s!r} (must be positive integer)")
+
+    # 3. Target groups (empty allowed = auto-sync; if provided, validate each entry)
+    raw_groups = _get("TARGET_GROUPS")
+    if raw_groups:
+        for item in raw_groups.split(","):
+            g = item.strip()
+            if not g:
+                continue
+            if re.fullmatch(r"-?\d+", g):
+                continue
+            cleaned = g.lstrip("@").strip()
+            if not re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_]{3,31}", cleaned):
+                errors.append(f"TARGET_GROUPS: invalid group identifier {g!r}")
+
+    # 4. Strict integer range checks (when explicitly set)
+    int_specs = [
+        ("LOOKBACK_HOURS", 1, MAX_LOOKBACK_HOURS),
+        ("CACHE_TTL_SECONDS", 30, 3600),
+        ("GROUP_SYNC_INTERVAL_SECONDS", 60, None),
+        ("DB_PRUNE_INTERVAL_SECONDS", 60, None),
+        ("LIVE_FALLBACK_MAX_GROUPS", 0, None),
+        ("LIVE_FALLBACK_MIN_RESULTS", 1, None),
+        ("AI_MAX_CANDIDATES", 1, 30),
+        ("OWNER_ALERT_COOLDOWN_SECONDS", 30, None),
+        ("AI_LOW_QUOTA_PCT", 1, 50),
+    ]
+    for name, min_v, max_v in int_specs:
+        raw = _get(name)
+        if not raw:
+            continue
+        if not re.fullmatch(r"-?\d+", raw):
+            errors.append(f"{name}: must be an integer (got {raw!r})")
+            continue
+        val = int(raw)
+        if min_v is not None and val < min_v:
+            errors.append(f"{name}: must be >= {min_v} (got {val})")
+        elif max_v is not None and val > max_v:
+            errors.append(f"{name}: must be <= {max_v} (got {val})")
+
+    # 5. Strict float range checks
+    raw_ai_timeout = _get("AI_TIMEOUT_SECONDS")
+    if raw_ai_timeout:
+        try:
+            tval = float(raw_ai_timeout)
+            if not math.isfinite(tval):
+                raise ValueError("non-finite")
+            if tval < 1.0 or tval > 15.0:
+                errors.append(f"AI_TIMEOUT_SECONDS: must be between 1.0 and 15.0 (got {tval})")
+        except ValueError:
+            errors.append(f"AI_TIMEOUT_SECONDS: must be a finite float (got {raw_ai_timeout!r})")
+
+    # 6. Strict boolean checks
+    for bname in ("AI_FILTER_ENABLED", "ROLLING_CACHE_ENABLED"):
+        raw_b = _get(bname)
+        if raw_b and raw_b.lower() not in _VALID_BOOL_VALUES:
+            errors.append(f"{bname}: must be boolean true/false/1/0 (got {raw_b!r})")
+
+    # 7. URL format check
+    raw_ai_url = _get("AI_API_BASE_URL")
+    if raw_ai_url and not re.match(r"^https?://", raw_ai_url, re.I):
+        errors.append(f"AI_API_BASE_URL: must start with http:// or https:// (got {raw_ai_url!r})")
+
+    if errors:
+        raise ValueError("Invalid configuration:\n- " + "\n- ".join(errors))
+
+
 def _validate_config() -> None:
-    missing = []
-    if not API_ID:
-        missing.append("API_ID")
-    if not API_HASH:
-        missing.append("API_HASH")
-    if not BOT_TOKEN:
-        missing.append("BOT_TOKEN")
-    if not SESSION_STRINGS:
-        missing.append("SESSION_STRINGS")
-    if missing:
-        raise ValueError(f"Missing required config in .env or script: {', '.join(missing)}")
+    validate_config_env(os.environ)
 
 
 async def main() -> None:
