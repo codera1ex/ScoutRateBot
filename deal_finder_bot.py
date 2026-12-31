@@ -248,6 +248,7 @@ class Listing:
     posted_at: datetime
     relevance_score: int = 0
     ai_unverified: bool = False
+    ai_service: Optional[str] = None
 
 
 @dataclass(slots=True)
@@ -1616,15 +1617,18 @@ def _call_ai_endpoint_sync(
     api_base_url: str,
     api_key: str,
     model: str,
-) -> tuple[Optional[set[int]], dict[str, str], dict]:
+) -> tuple[Optional[dict[int, dict[str, Optional[str]]]], dict[str, str], dict]:
     url = f"{api_base_url.rstrip('/')}/chat/completions"
     system_prompt = (
-        "You are a strict marketplace search filter classifying Telegram posts. "
-        "Given a search query and candidate posts, return ONLY valid JSON: {\"keep_ids\": [list of integer ids]}. "
-        "Keep ONLY genuine seller offers matching the requested product OR service "
-        "(including accounts, subscriptions, panels, ban/removal or unban/recovery services when that matches the query). "
-        "Reject buyers (WTB/need/want/LF/buying), scam warnings, casual chatter, or mismatched services "
-        "(e.g. reject an unban/ban-removal service if the query asks to buy accounts, and reject accounts if the query asks for bans/removals)."
+        "You are a strict marketplace search filter and listing refiner for Telegram posts. "
+        "Given a search query and candidate posts, return ONLY valid JSON: "
+        '{"items": [{"id": 0, "service": "2-5 word clean service", "price": "$10 or null"}]}. '
+        "Include ONLY genuine seller offers matching the requested product OR service "
+        "(accounts, subscriptions, panels, ban/removal, or unban/recovery when that matches the query). "
+        "Reject buyers (WTB/need/want/LF/buying), scam warnings, casual chatter, crypto/INR exchange spam (e.g. 1 USDT = 148 INR), or mismatched services. "
+        "For each kept item: "
+        "'service' must be 2-5 plain words describing ONLY what is being sold (no emojis, no @handles, no promo fluff like 'trusted/fast/dm'). "
+        "'price' must be the exact price string from the post (e.g. '$300', '₹499', '10 USDT') or null if not stated. Never guess a price."
     )
     user_payload = json.dumps({"query": query, "candidates": items_payload}, ensure_ascii=False)
     body = json.dumps(
@@ -1659,22 +1663,49 @@ def _call_ai_endpoint_sync(
     if not match:
         return None, headers, usage
     parsed = json.loads(match.group(0))
+
+    refined: dict[int, dict[str, Optional[str]]] = {}
+    items = parsed.get("items")
+    if isinstance(items, list):
+        for entry in items:
+            if not isinstance(entry, dict):
+                continue
+            raw_id = entry.get("id")
+            if isinstance(raw_id, int):
+                eid = raw_id
+            elif isinstance(raw_id, str) and raw_id.isdigit():
+                eid = int(raw_id)
+            else:
+                continue
+            svc = entry.get("service")
+            svc_clean = re.sub(r"\s+", " ", str(svc)).strip()[:60] if svc else None
+            prc = entry.get("price")
+            prc_clean = re.sub(r"\s+", " ", str(prc)).strip()[:24] if prc else None
+            if prc_clean and prc_clean.lower() in ("null", "none", "unpriced", "n/a", "dm", "dm for price"):
+                prc_clean = None
+            refined[eid] = {"service": svc_clean, "price": prc_clean}
+        return refined, headers, usage
+
+    # Backward-compatible fallback if model returns {"keep_ids": [...]}
     keep_ids = parsed.get("keep_ids")
-    if not isinstance(keep_ids, list):
-        return None, headers, usage
-    ids = {int(x) for x in keep_ids if isinstance(x, int) or (isinstance(x, str) and x.isdigit())}
-    return ids, headers, usage
+    if isinstance(keep_ids, list):
+        for x in keep_ids:
+            if isinstance(x, int) or (isinstance(x, str) and x.isdigit()):
+                refined[int(x)] = {"service": None, "price": None}
+        return refined, headers, usage
+
+    return None, headers, usage
 
 
 def _call_ai_judge_sync(query: str, items_payload: list[dict]) -> Optional[set[int]]:
-    keep_ids, _, _ = _call_ai_endpoint_sync(
+    refined, _, _ = _call_ai_endpoint_sync(
         query,
         items_payload,
         api_base_url=AI_API_BASE_URL,
         api_key=AI_API_KEY,
         model=AI_MODEL,
     )
-    return keep_ids
+    return set(refined.keys()) if refined is not None else None
 
 
 def _rank_listings_for_query(query: str, listings: list[Listing]) -> list[Listing]:
@@ -1799,7 +1830,22 @@ async def _ai_judge_listings(query: str, listings: list[Listing]) -> list[Listin
             if keep_ids is None:
                 logger.warning("AI judge (%s) returned unparseable JSON; trying fallback.", target["model"])
                 continue
-            return _apply_ai_fallback(head, tail, keep_ids)
+            for _cid, _meta in keep_ids.items():
+                if 0 <= _cid < len(head):
+                    _it = head[_cid]
+                    if _meta.get("service"):
+                        try:
+                            _it.ai_service = _meta["service"]
+                        except Exception:
+                            pass
+                    if _meta.get("price"):
+                        _pd, _pv = extract_price(_meta["price"])
+                        if _pd:
+                            _it.price_text = _pd
+                            _it.price_value = _pv
+                        elif not _it.price_text:
+                            _it.price_text = _meta["price"]
+            return _apply_ai_fallback(head, tail, set(keep_ids.keys()))
 
         except urllib.error.HTTPError as exc:
             err_headers = {k.lower(): v for k, v in (exc.headers.items() if exc.headers else [])}
@@ -2893,7 +2939,8 @@ def _format_card(index: int, item: Listing) -> str:
         if _p_disp:
             item.price_text = _p_disp
             item.price_value = _p_val
-    smart_snippet = _extract_best_snippet(
+    ai_svc = (getattr(item, 'ai_service', '') or '').strip()
+    smart_snippet = ai_svc or _extract_best_snippet(
         getattr(item, 'raw_text', '') or '',
         getattr(item, 'snippet', '') or '',
         preferred_price=item.price_text or '',
