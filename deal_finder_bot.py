@@ -857,6 +857,9 @@ def _build_price_result(
         if value <= 5 or re.match(r"^\s*(?:rating|review|seller|vouch|service)", trailing):
             return None
 
+    if re.match(r"^\s*=", full_text[match_end : match_end + 8]):
+        return None
+
     label, is_prefix, inr_rate = CURRENCY_INFO[code]
     inr_equiv = value * inr_rate
 
@@ -2444,6 +2447,26 @@ class WorkerPool:
                 elif isinstance(batch, Exception):
                     logger.warning("Worker search error: %s", batch)
 
+        q_lower = raw_query.lower()
+        allow_crypto_spam = bool(re.search(r"\b(usdt|exchange|inr|crypto|fund)\b", q_lower))
+        if not allow_crypto_spam:
+            collected = [
+                it for it in collected
+                if not _is_crypto_or_promo_spam(getattr(it, "raw_text", "") or getattr(it, "snippet", "") or "")
+            ]
+
+        short_tokens = [t for t in match_tokens if len(t) <= 3 and t.isascii() and t.isalpha()]
+        if short_tokens and len(match_tokens) == 1:
+            tok = short_tokens[0]
+            if tok == "usa":
+                strict_re = re.compile(r"(\busa\b|\bunited states\b|🇺🇸|сша)", re.I)
+            else:
+                strict_re = re.compile(rf"\b{re.escape(tok)}\b", re.I)
+            collected = [
+                it for it in collected
+                if strict_re.search(getattr(it, "raw_text", "") or getattr(it, "snippet", "") or "")
+            ]
+
         ranked = deduplicate_and_rank(collected)
         if AI_FILTER_ENABLED and AI_API_KEY and ranked:
             ranked = await _ai_judge_listings(raw_query, ranked)
@@ -2801,7 +2824,7 @@ _NOISE_LINE_RE = re.compile(
     re.I,
 )
 _CRYPTO_EXCHANGE_RE = re.compile(
-    r"\b(hong kong|wecoin|वीकॉइन|usdt|currency exchange|क्रिएट कार्ड|क्रेडिट कार्ड पुनर्भुगतान|stop posting your own promo)\b",
+    r"(\b(hong kong|wecoin|वीकॉइन|currency exchange|mixed funds?|hacker funds?|secure funds?|credit card repayment|क्रिएट कार्ड|क्रेडिट कार्ड पुनर्भुगतान|stop posting your own promo)\b|1\s*usdt\s*=)",
     re.I,
 )
 _SIGNAL_LINE_RE = re.compile(
