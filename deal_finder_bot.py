@@ -1761,6 +1761,28 @@ def _validate_ai_service_label(label: Optional[str], item: Listing) -> Optional[
     return clean
 
 
+from urllib.parse import urlparse as _urlparse
+
+def _validate_ai_endpoint_url(url: str, *, allow_empty: bool = False) -> tuple[bool, str]:
+    cleaned = (url or '').strip()
+    if not cleaned:
+        return (True, '') if allow_empty else (False, 'empty endpoint URL')
+    try:
+        parsed = _urlparse(cleaned)
+    except Exception:
+        return False, 'malformed endpoint URL'
+    scheme = (parsed.scheme or '').lower()
+    host = (parsed.hostname or '').lower()
+    if not host:
+        return False, 'missing endpoint host'
+    if parsed.username or parsed.password:
+        return False, 'credentials in endpoint URL are forbidden'
+    if scheme == 'https':
+        return True, ''
+    if scheme == 'http' and host in ('localhost', '127.0.0.1', '::1'):
+        return True, ''
+    return False, f'unsupported or insecure scheme {scheme!r}'
+
 def _call_ai_endpoint_sync(
     query: str,
     items_payload: list[dict],
@@ -1769,6 +1791,9 @@ def _call_ai_endpoint_sync(
     api_key: str,
     model: str,
 ) -> tuple[Optional[dict[int, dict[str, Optional[str]]]], dict[str, str], dict]:
+    ok_ep, ep_reason = _validate_ai_endpoint_url(api_base_url, allow_empty=False)
+    if not ok_ep:
+        raise ValueError(f"Blocked AI endpoint ({ep_reason})")
     url = f"{api_base_url.rstrip('/')}/chat/completions"
     system_prompt = (
         "You are a strict marketplace search filter for structured product candidates. "
@@ -1941,8 +1966,16 @@ def _extract_plan_durations(text: str) -> set[str]:
 
 
 def _extract_plan_variants(text: str) -> set[str]:
-    tokens = set(re.findall(r"[a-z0-9]+", (text or "").lower()))
-    return tokens & _PLAN_VARIANT_TOKENS
+    low = (text or "").lower()
+    negated = {
+        m.group(1).lower()
+        for m in re.finditer(
+            r"\b(?:no|not|non[-\s]?|without|excl(?:uding)?)\s+(4k|uhd|hd|pro|plus|team|business|enterprise|family|individual|private|shared|student|edu|premium)\b",
+            low,
+        )
+    }
+    tokens = set(re.findall(r"[a-z0-9]+", low))
+    return (tokens & _PLAN_VARIANT_TOKENS) - negated
 
 
 def _is_exact_plan_match(item: Listing, query: str) -> bool:
@@ -4203,8 +4236,8 @@ def validate_config_env(env: Optional[dict[str, str]] = None) -> None:
         raw = _get(name)
         if not raw:
             continue
-        if not re.fullmatch(r"[+-]?\d+", raw):
-            errors.append(f"{name}: must be an integer (got {raw!r})")
+        if len(raw) > 64 or not re.fullmatch(r"[+-]?\d+", raw):
+            errors.append(f"{name}: must be a valid bounded integer (got {raw[:32]!r})")
             continue
         val = int(raw)
         if min_v is not None and val < min_v:
@@ -4238,11 +4271,15 @@ def validate_config_env(env: Optional[dict[str, str]] = None) -> None:
         if raw_b and raw_b.lower() not in _VALID_BOOL_VALUES:
             errors.append(f"{bname}: must be boolean true/false/1/0 (got {raw_b!r})")
 
-    # 7. URL format checks
-    for uname in ("AI_API_BASE_URL", "AI_BACKUP_API_BASE_URL", "SUPPORT_GROUP_URL"):
+    # 7. URL format & AI endpoint security checks (C11)
+    for uname in ("AI_API_BASE_URL", "AI_BACKUP_API_BASE_URL"):
         raw_url = _get(uname)
-        if raw_url and not re.match(r"^https?://", raw_url, re.I):
-            errors.append(f"{uname}: must start with http:// or https:// (got {raw_url!r})")
+        ok_u, reason_u = _validate_ai_endpoint_url(raw_url, allow_empty=True)
+        if not ok_u:
+            errors.append(f"{uname}: {reason_u} (got {raw_url!r})")
+    raw_support = _get("SUPPORT_GROUP_URL")
+    if raw_support and not re.match(r"^https?://", raw_support, re.I):
+        errors.append(f"SUPPORT_GROUP_URL: must start with http:// or https:// (got {raw_support!r})")
 
     if errors:
         raise ValueError("Invalid configuration:\n- " + "\n- ".join(errors))
@@ -4267,10 +4304,21 @@ async def main() -> None:
     register_handlers(bot, pool, cache)
 
     logger.info("Starting userbot worker pool...")
-    await pool.start()
-
-    logger.info("Starting main bot...")
-    await bot.start()
+    try:
+        await pool.start()
+        logger.info("Starting main bot...")
+        await bot.start()
+    except Exception:
+        for step_name, coro in (
+            ("bot.stop", bot.stop()),
+            ("pool.stop", pool.stop()),
+            ("cache.stop_cleanup_loop", cache.stop_cleanup_loop()),
+        ):
+            try:
+                await coro
+            except Exception as cleanup_exc:
+                logger.warning("Startup rollback %s failed: %s", step_name, cleanup_exc)
+        raise
     cache.start_cleanup_loop(interval_seconds=30)
 
     loop = asyncio.get_running_loop()
