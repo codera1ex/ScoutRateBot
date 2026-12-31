@@ -225,6 +225,8 @@ LOOKBACK_HOURS = _env_int("LOOKBACK_HOURS", 12, min_val=1, max_val=MAX_LOOKBACK_
 CACHE_TTL_SECONDS = _env_int("CACHE_TTL_SECONDS", 120, min_val=30, max_val=3600)
 MAX_CONCURRENT_CHATS = _env_int("MAX_CONCURRENT_CHATS", 5, min_val=1, max_val=25)
 RESULTS_PER_PAGE = _env_int("RESULTS_PER_PAGE", 5, min_val=1, max_val=10)
+CHAT_SCAN_TIMEOUT_SECONDS = _env_float("CHAT_SCAN_TIMEOUT_SECONDS", 8.0, min_val=1.0, max_val=30.0)
+LIVE_SEARCH_TIMEOUT_SECONDS = _env_float("LIVE_SEARCH_TIMEOUT_SECONDS", 22.0, min_val=3.0, max_val=60.0)
 USER_COOLDOWN_SECONDS = _env_int("USER_COOLDOWN_SECONDS", 5, min_val=1, max_val=120)
 USD_TO_INR_RATE = _env_float("USD_TO_INR_RATE", 86.0, min_val=1.0, max_val=10000.0)
 
@@ -262,17 +264,46 @@ class SearchSession:
     expires_at: float
 
 
-class EphemeralCache:
-    """Temporary RAM store — results auto-delete after TTL (no permanent DB)."""
+def can_access_session(session: Optional[SearchSession], user_id: Optional[int]) -> bool:
+    """Fail-closed session ownership check (#5)."""
+    return bool(session is not None and user_id is not None and user_id > 0 and session.user_id == user_id)
 
-    def __init__(self, ttl_seconds: int = 120) -> None:
+
+def resolve_tos_target(
+    cache: "EphemeralCache",
+    search_id: str,
+    user_id: Optional[int],
+    page: int,
+) -> tuple[Optional[str], int]:
+    """Only link Back to Results if the session exists and belongs to the requester (#5)."""
+    if not search_id:
+        return None, 1
+    session = cache.get(search_id)
+    if not can_access_session(session, user_id):
+        return None, 1
+    return search_id, max(1, page)
+
+
+class EphemeralCache:
+    """Bounded temporary RAM store — auto-evicts expired & oldest entries (#5, #8)."""
+
+    def __init__(self, ttl_seconds: int = 120, max_entries: int = 2000) -> None:
         self._ttl = ttl_seconds
+        self._max_entries = max(1, max_entries)
         self._store: dict[str, SearchSession] = {}
         self._task: Optional[asyncio.Task] = None
 
     def put(self, user_id: int, query: str, listings: list[Listing]) -> SearchSession:
         now = time.monotonic()
-        search_id = secrets.token_hex(4)
+        if len(self._store) >= self._max_entries:
+            self.purge_expired()
+        while len(self._store) >= self._max_entries:
+            oldest_key = min(self._store, key=lambda k: self._store[k].created_at)
+            self._store.pop(oldest_key, None)
+
+        search_id = secrets.token_hex(6)
+        while search_id in self._store:
+            search_id = secrets.token_hex(6)
         session = SearchSession(
             search_id=search_id,
             user_id=user_id,
@@ -2008,6 +2039,7 @@ class RollingSellerStore:
         self._conn = sqlite3.connect(db_path, check_same_thread=False, timeout=10.0)
         self._conn.row_factory = sqlite3.Row
         self._has_fts = False
+        self._closed = False
         self._init_schema()
 
     def _init_schema(self) -> None:
@@ -2094,55 +2126,67 @@ class RollingSellerStore:
         posted_at_ts: float,
         cutoff_ts: float,
     ) -> bool:
+        if posted_at_ts < cutoff_ts:
+            return False
         hp = 1 if has_price else 0
         with self._lock:
-            existing = self._conn.execute(
-                "SELECT has_price, posted_at FROM seller_offers WHERE chat_id = ? AND seller_key = ?",
-                (chat_id, seller_key),
-            ).fetchone()
+            if self._closed:
+                return False
+            try:
+                existing = self._conn.execute(
+                    "SELECT has_price, posted_at FROM seller_offers WHERE chat_id = ? AND seller_key = ?",
+                    (chat_id, seller_key),
+                ).fetchone()
 
-            if existing is not None:
-                ex_hp = int(existing["has_price"])
-                ex_ts = float(existing["posted_at"])
-                # Never overwrite a recent priced catalog with a newer unpriced bump
-                if ex_hp == 1 and hp == 0 and ex_ts >= cutoff_ts:
-                    return False
-                # Never overwrite a newer offer with an older one (unless upgrading unpriced -> priced)
-                if posted_at_ts < ex_ts and not (ex_hp == 0 and hp == 1):
-                    return False
+                if existing is not None:
+                    ex_hp = int(existing["has_price"])
+                    ex_ts = float(existing["posted_at"])
+                    # Never overwrite a recent priced catalog with a newer unpriced bump
+                    if ex_hp == 1 and hp == 0 and ex_ts >= cutoff_ts:
+                        return False
+                    # Never overwrite a newer offer with an older one (unless upgrading unpriced -> priced)
+                    if posted_at_ts < ex_ts and not (ex_hp == 0 and hp == 1):
+                        return False
 
-            self._conn.execute(
-                """
-                INSERT INTO seller_offers (
-                    chat_id, chat_title, seller_key, seller_id, seller_name,
-                    username, raw_text, has_price, message_link, posted_at
+                self._conn.execute(
+                    """
+                    INSERT INTO seller_offers (
+                        chat_id, chat_title, seller_key, seller_id, seller_name,
+                        username, raw_text, has_price, message_link, posted_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(chat_id, seller_key) DO UPDATE SET
+                        chat_title = excluded.chat_title,
+                        seller_id = excluded.seller_id,
+                        seller_name = excluded.seller_name,
+                        username = excluded.username,
+                        raw_text = excluded.raw_text,
+                        has_price = excluded.has_price,
+                        message_link = excluded.message_link,
+                        posted_at = excluded.posted_at
+                    """,
+                    (
+                        chat_id,
+                        chat_title,
+                        seller_key,
+                        seller_id,
+                        seller_name,
+                        username,
+                        raw_text,
+                        hp,
+                        message_link,
+                        posted_at_ts,
+                    ),
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(chat_id, seller_key) DO UPDATE SET
-                    chat_title = excluded.chat_title,
-                    seller_id = excluded.seller_id,
-                    seller_name = excluded.seller_name,
-                    username = excluded.username,
-                    raw_text = excluded.raw_text,
-                    has_price = excluded.has_price,
-                    message_link = excluded.message_link,
-                    posted_at = excluded.posted_at
-                """,
-                (
-                    chat_id,
-                    chat_title,
-                    seller_key,
-                    seller_id,
-                    seller_name,
-                    username,
-                    raw_text,
-                    hp,
-                    message_link,
-                    posted_at_ts,
-                ),
-            )
-            self._conn.commit()
-            return True
+                self._conn.commit()
+                return True
+            except sqlite3.Error as exc:
+                try:
+                    self._conn.rollback()
+                except sqlite3.Error:
+                    pass
+                logger.warning("RollingSellerStore upsert failed: %s", exc)
+                return False
 
     def _build_fts_query(self, match_tokens: list[str]) -> str:
         core_tokens = [
@@ -2180,6 +2224,8 @@ class RollingSellerStore:
         fts_query = self._build_fts_query(match_tokens) if self._has_fts else ""
 
         with self._lock:
+            if self._closed:
+                return []
             if fts_query:
                 try:
                     cur = self._conn.execute(
@@ -2196,52 +2242,76 @@ class RollingSellerStore:
                     )
                     for r in cur.fetchall():
                         rows_by_id[int(r["id"])] = dict(r)
-                except sqlite3.OperationalError as exc:
+                except sqlite3.Error as exc:
                     logger.debug("FTS5 query fallback for %r: %s", fts_query, exc)
 
             # Bounded recent scan fallback for rare prefix typos (e.g. 'ntflix') or non-ASCII queries
             if len(rows_by_id) < 20:
-                cur = self._conn.execute(
-                    """
-                    SELECT id, chat_id, chat_title, seller_id, seller_name,
-                           username, raw_text, message_link, posted_at
-                    FROM seller_offers
-                    WHERE posted_at >= ?
-                    ORDER BY posted_at DESC
-                    LIMIT 1500
-                    """,
-                    (cutoff_ts,),
-                )
-                for r in cur.fetchall():
-                    rid = int(r["id"])
-                    if rid not in rows_by_id:
-                        rows_by_id[rid] = dict(r)
+                try:
+                    cur = self._conn.execute(
+                        """
+                        SELECT id, chat_id, chat_title, seller_id, seller_name,
+                               username, raw_text, message_link, posted_at
+                        FROM seller_offers
+                        WHERE posted_at >= ?
+                        ORDER BY posted_at DESC
+                        LIMIT 1500
+                        """,
+                        (cutoff_ts,),
+                    )
+                    for r in cur.fetchall():
+                        rid = int(r["id"])
+                        if rid not in rows_by_id:
+                            rows_by_id[rid] = dict(r)
+                except sqlite3.Error as exc:
+                    logger.warning("RollingSellerStore fallback scan failed: %s", exc)
 
         return list(rows_by_id.values())
 
     def prune_expired(self, cutoff_ts: float) -> tuple[int, int]:
         with self._lock:
-            cur = self._conn.execute("DELETE FROM seller_offers WHERE posted_at < ?", (cutoff_ts,))
-            deleted = cur.rowcount or 0
-            remaining = int(self._conn.execute("SELECT COUNT(*) FROM seller_offers").fetchone()[0])
-            self._conn.commit()
+            if self._closed:
+                return 0, 0
             try:
-                self._conn.execute("PRAGMA wal_checkpoint(PASSIVE);")
-            except sqlite3.Error:
-                pass
-            return deleted, remaining
+                cur = self._conn.execute("DELETE FROM seller_offers WHERE posted_at < ?", (cutoff_ts,))
+                deleted = cur.rowcount or 0
+                remaining = int(self._conn.execute("SELECT COUNT(*) FROM seller_offers").fetchone()[0])
+                self._conn.commit()
+                try:
+                    self._conn.execute("PRAGMA wal_checkpoint(PASSIVE);")
+                except sqlite3.Error:
+                    pass
+                return deleted, remaining
+            except sqlite3.Error as exc:
+                try:
+                    self._conn.rollback()
+                except sqlite3.Error:
+                    pass
+                logger.warning("RollingSellerStore prune failed: %s", exc)
+                return 0, 0
 
     def count(self) -> int:
         with self._lock:
-            return int(self._conn.execute("SELECT COUNT(*) FROM seller_offers").fetchone()[0])
+            if self._closed:
+                return 0
+            try:
+                return int(self._conn.execute("SELECT COUNT(*) FROM seller_offers").fetchone()[0])
+            except sqlite3.Error:
+                return 0
 
     def close(self) -> None:
         with self._lock:
+            if self._closed:
+                return
+            self._closed = True
             try:
                 self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
             except sqlite3.Error:
                 pass
-            self._conn.close()
+            try:
+                self._conn.close()
+            except sqlite3.Error:
+                pass
 
 
 class WorkerPool:
@@ -2560,12 +2630,19 @@ class WorkerPool:
                 and len(collected) < LIVE_FALLBACK_MIN_RESULTS
             )
         )
-        if need_live:
+        if need_live and self._clients:
             tasks = [
                 self._search_worker(idx, client, tg_query, match_tokens, cutoff)
                 for idx, client in enumerate(self._clients)
             ]
-            nested = await asyncio.gather(*tasks, return_exceptions=True)
+            try:
+                nested = await asyncio.wait_for(
+                    asyncio.gather(*tasks, return_exceptions=True),
+                    timeout=LIVE_SEARCH_TIMEOUT_SECONDS,
+                )
+            except asyncio.TimeoutError:
+                logger.warning("Live search timed out after %.1fs for %r", LIVE_SEARCH_TIMEOUT_SECONDS, raw_query)
+                nested = []
             for batch in nested:
                 if isinstance(batch, list):
                     collected.extend(batch)
@@ -2593,7 +2670,7 @@ class WorkerPool:
             ]
 
         ranked = deduplicate_and_rank(collected)
-        if AI_FILTER_ENABLED and AI_API_KEY and ranked:
+        if ranked:
             ranked = await _ai_judge_listings(raw_query, ranked)
         return tg_query, ranked
 
@@ -2613,12 +2690,28 @@ class WorkerPool:
 
         async def scan(chat_id: int, title: str) -> list[Listing]:
             async with sem:
-                return await self._scan_single_chat(
-                    client, chat_id, title, tg_query, match_tokens, cutoff
-                )
+                try:
+                    return await asyncio.wait_for(
+                        self._scan_single_chat(
+                            client, chat_id, title, tg_query, match_tokens, cutoff
+                        ),
+                        timeout=CHAT_SCAN_TIMEOUT_SECONDS,
+                    )
+                except asyncio.TimeoutError:
+                    logger.warning("Chat scan timed out after %.1fs (chat_id=%s)", CHAT_SCAN_TIMEOUT_SECONDS, chat_id)
+                    return []
 
-        results = await asyncio.gather(*(scan(cid, title) for cid, title in chats))
-        return [item for batch in results for item in batch]
+        results = await asyncio.gather(
+            *(scan(cid, title) for cid, title in chats),
+            return_exceptions=True,
+        )
+        merged: list[Listing] = []
+        for batch in results:
+            if isinstance(batch, list):
+                merged.extend(batch)
+            elif isinstance(batch, Exception):
+                logger.debug("Chat scan raised unhandled error: %s", batch)
+        return merged
 
     async def _scan_single_chat(
         self,
@@ -3563,6 +3656,8 @@ async def _safe_edit_or_reply(
 
 def register_handlers(bot: Client, pool: WorkerPool, cache: EphemeralCache) -> None:
     user_last_search: dict[int, float] = {}
+    active_user_searches: set[int] = set()
+    active_refreshes: set[str] = set()
 
     def _is_admin(user_id: int) -> bool:
         # Strict default-deny: if ADMIN_IDS is empty, admin commands stay disabled
@@ -3590,6 +3685,13 @@ def register_handlers(bot: Client, pool: WorkerPool, cache: EphemeralCache) -> N
             )
             return
 
+        if user_id in active_user_searches:
+            await target_msg.reply_text(
+                "<blockquote>⏳ Ek search already chal rahi hai — uske complete hone ka wait karo.</blockquote>",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+
         wait_left = _check_cooldown(user_id)
         if wait_left > 0:
             await target_msg.reply_text(
@@ -3598,33 +3700,37 @@ def register_handlers(bot: Client, pool: WorkerPool, cache: EphemeralCache) -> N
             )
             return
 
-        status_msg = await target_msg.reply_text(
-            format_searching(raw_query, pool.total_indexed_groups),
-            parse_mode=ParseMode.HTML,
-            disable_web_page_preview=True,
-        )
-
+        active_user_searches.add(user_id)
         try:
-            _, listings = await pool.search_all(raw_query)
-        except Exception as exc:
-            logger.error("Search failed for query %r: %s", raw_query, exc)
-            _, home_kb = format_welcome(pool.active_sessions, pool.total_indexed_groups)
-            await _safe_edit_or_reply(
-                status_msg,
-                f"<b>{_e('warn', '⚠️')} Search temporarily failed.</b>\n"
-                "<blockquote>Thodi der baad dubara try karo.</blockquote>",
-                reply_markup=home_kb,
+            status_msg = await target_msg.reply_text(
+                format_searching(raw_query, pool.total_indexed_groups),
+                parse_mode=ParseMode.HTML,
+                disable_web_page_preview=True,
             )
-            return
 
-        if not listings:
-            no_res_text, no_res_kb = format_no_results(raw_query)
-            await _safe_edit_or_reply(status_msg, no_res_text, reply_markup=no_res_kb)
-            return
+            try:
+                _, listings = await pool.search_all(raw_query)
+            except Exception as exc:
+                logger.error("Search failed for query %r: %s", raw_query, exc)
+                _, home_kb = format_welcome(pool.active_sessions, pool.total_indexed_groups)
+                await _safe_edit_or_reply(
+                    status_msg,
+                    f"<b>{_e('warn', '⚠️')} Search temporarily failed.</b>\n"
+                    "<blockquote>Thodi der baad dubara try karo.</blockquote>",
+                    reply_markup=home_kb,
+                )
+                return
 
-        session = cache.put(user_id=user_id, query=raw_query, listings=listings)
-        text, keyboard = format_results_page(session, page=1)
-        await _safe_edit_or_reply(status_msg, text, reply_markup=keyboard)
+            if not listings:
+                no_res_text, no_res_kb = format_no_results(raw_query)
+                await _safe_edit_or_reply(status_msg, no_res_text, reply_markup=no_res_kb)
+                return
+
+            session = cache.put(user_id=user_id, query=raw_query, listings=listings)
+            text, keyboard = format_results_page(session, page=1)
+            await _safe_edit_or_reply(status_msg, text, reply_markup=keyboard)
+        finally:
+            active_user_searches.discard(user_id)
 
     @bot.on_message(filters.private & filters.incoming & ~filters.me & filters.command("start"))
     async def start_cmd(_: Client, message: Message) -> None:
@@ -3764,7 +3870,9 @@ def register_handlers(bot: Client, pool: WorkerPool, cache: EphemeralCache) -> N
             parts = data.split(":")
             sid = parts[1] if len(parts) > 1 else ""
             pg = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 1
-            text, keyboard = format_terms(search_id=sid, page=max(1, pg))
+            uid = cb.from_user.id if cb.from_user else None
+            safe_sid, safe_pg = resolve_tos_target(cache, sid, uid, pg)
+            text, keyboard = format_terms(search_id=safe_sid, page=safe_pg)
             await asyncio.gather(
                 cb.answer(),
                 _safe_edit_or_reply(cb.message, text, reply_markup=keyboard),
@@ -3796,8 +3904,9 @@ def register_handlers(bot: Client, pool: WorkerPool, cache: EphemeralCache) -> N
         search_id = parts[1] if len(parts) > 1 else ""
 
         if action == "cl":
+            uid = cb.from_user.id if cb.from_user else None
             existing = cache.get(search_id)
-            if existing and cb.from_user and cb.from_user.id != existing.user_id:
+            if existing and not can_access_session(existing, uid):
                 await cb.answer("Ye tumhara search result nahi hai.", show_alert=True)
                 return
             cache.delete(search_id)
@@ -3827,7 +3936,8 @@ def register_handlers(bot: Client, pool: WorkerPool, cache: EphemeralCache) -> N
             )
             return
 
-        if cb.from_user and cb.from_user.id != session.user_id:
+        uid = cb.from_user.id if cb.from_user else None
+        if not can_access_session(session, uid):
             await cb.answer("Ye tumhara search result nahi hai.", show_alert=True)
             return
 
@@ -3845,33 +3955,39 @@ def register_handlers(bot: Client, pool: WorkerPool, cache: EphemeralCache) -> N
             return
 
         if action == "rf":
-            if cb.from_user:
-                wait_left = _check_cooldown(cb.from_user.id)
-                if wait_left > 0:
-                    await cb.answer(
-                        f"⏳ {int(wait_left) + 1}s baad refresh karo.",
-                        show_alert=False,
-                    )
+            if search_id in active_refreshes:
+                await cb.answer("🔄 Refresh already in progress...", show_alert=False)
+                return
+            wait_left = _check_cooldown(uid)
+            if wait_left > 0:
+                await cb.answer(
+                    f"⏳ {int(wait_left) + 1}s baad refresh karo.",
+                    show_alert=False,
+                )
+                return
+
+            active_refreshes.add(search_id)
+            try:
+                await cb.answer("🔄 Fetching fresh live offers...")
+                try:
+                    _, listings = await pool.search_all(session.query)
+                except Exception as exc:
+                    logger.error("Refresh failed for query %r: %s", session.query, exc)
+                    text, kb = format_welcome(pool.active_sessions, pool.total_indexed_groups)
+                    await _safe_edit_or_reply(cb.message, text, reply_markup=kb)
                     return
 
-            await cb.answer("🔄 Fetching fresh live offers...")
-            try:
-                _, listings = await pool.search_all(session.query)
-            except Exception as exc:
-                logger.error("Refresh failed for query %r: %s", session.query, exc)
-                text, kb = format_welcome(pool.active_sessions, pool.total_indexed_groups)
-                await _safe_edit_or_reply(cb.message, text, reply_markup=kb)
-                return
+                cache.delete(search_id)
+                if not listings:
+                    no_res_text, no_res_kb = format_no_results(session.query)
+                    await _safe_edit_or_reply(cb.message, no_res_text, reply_markup=no_res_kb)
+                    return
 
-            cache.delete(search_id)
-            if not listings:
-                no_res_text, no_res_kb = format_no_results(session.query)
-                await _safe_edit_or_reply(cb.message, no_res_text, reply_markup=no_res_kb)
-                return
-
-            fresh = cache.put(user_id=session.user_id, query=session.query, listings=listings)
-            text, keyboard = format_results_page(fresh, page=1)
-            await _safe_edit_or_reply(cb.message, text, reply_markup=keyboard)
+                fresh = cache.put(user_id=session.user_id, query=session.query, listings=listings)
+                text, keyboard = format_results_page(fresh, page=1)
+                await _safe_edit_or_reply(cb.message, text, reply_markup=keyboard)
+            finally:
+                active_refreshes.discard(search_id)
 
 
 _VALID_BOOL_VALUES = {"1", "0", "true", "false", "yes", "no", "on", "off"}
@@ -4037,11 +4153,23 @@ async def main() -> None:
         raise
     finally:
         logger.info("Shutting down cleanly...")
-        logger.removeHandler(err_handler)
-        owner_alerts.detach()
-        await cache.stop_cleanup_loop()
-        await bot.stop()
-        await pool.stop()
+        for step_name, fn in (
+            ("removeHandler", lambda: logger.removeHandler(err_handler)),
+            ("owner_alerts.detach", owner_alerts.detach),
+        ):
+            try:
+                fn()
+            except Exception as exc:
+                logger.warning("Shutdown step %s failed: %s", step_name, exc)
+        for step_name, coro in (
+            ("cache.stop_cleanup_loop", cache.stop_cleanup_loop()),
+            ("bot.stop", bot.stop()),
+            ("pool.stop", pool.stop()),
+        ):
+            try:
+                await coro
+            except Exception as exc:
+                logger.warning("Shutdown step %s failed: %s", step_name, exc)
 
 
 if __name__ == "__main__":
