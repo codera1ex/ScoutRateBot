@@ -3607,6 +3607,20 @@ _BOT_API_LOCK = _threading.Lock()
 _BOT_API_CONN: _http_client.HTTPSConnection | None = None
 
 
+def _extract_retry_after_seconds(detail: object) -> Optional[float]:
+    if not detail:
+        return None
+    if isinstance(detail, dict):
+        params = detail.get('parameters') or {}
+        if isinstance(params, dict) and 'retry_after' in params:
+            try:
+                return max(0.0, float(params['retry_after']))
+            except (TypeError, ValueError):
+                return None
+    m = re.search(r'retry[_\s-]*after[^\d]*(\d+(?:\.\d+)?)', str(detail), re.I)
+    return float(m.group(1)) if m else None
+
+
 def _bot_api_call_sync(method: str, payload: dict) -> dict | None:
     global _BOT_API_CONN
     token = _os.getenv("BOT_TOKEN", "").strip()
@@ -3753,16 +3767,20 @@ async def _safe_edit_or_reply(
         )
     except MessageNotModified:
         return
-    except RPCError:
-        try:
-            await msg.reply_text(
-                text,
-                reply_markup=reply_markup,
-                parse_mode=ParseMode.HTML,
-                disable_web_page_preview=True,
-            )
-        except RPCError:
-            pass
+    except RPCError as exc:
+        err_low = str(exc).lower()
+        if "message_id_invalid" in err_low or "message to edit not found" in err_low:
+            try:
+                await msg.reply_text(
+                    text,
+                    reply_markup=reply_markup,
+                    parse_mode=ParseMode.HTML,
+                    disable_web_page_preview=True,
+                )
+            except RPCError:
+                pass
+        else:
+            logger.debug("Skipping blind resend after uncertain edit error: %s", exc)
 
 
 def register_handlers(bot: Client, pool: WorkerPool, cache: EphemeralCache) -> None:

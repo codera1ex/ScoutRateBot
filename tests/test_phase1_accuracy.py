@@ -152,16 +152,27 @@ class TestRemediationPhase1PrivacyAccuracyAndEligibility(unittest.TestCase):
         self.assertNotIn("₹49", card)
 
     def test_ai_malformed_output_marks_unavailable_and_rejected_items_marked_explicitly(self):
-        # #4: Malformed AI response fails over and marks all items unavailable (never verified or silently unreviewed)
+        # #4: Malformed AI response fails over and marks all items unavailable; rejected items are explicit
         a = _make_listing(snippet="Canva Pro 1m", raw_text="WTS Canva Pro 1m ₹99", price_text="₹99", price_value=99.0)
         b = _make_listing(snippet="Random chatter", raw_text="WTS Random", price_text=None, price_value=None)
         c = _make_listing(snippet="Canva Pro 1y", raw_text="WTS Canva Pro 1y ₹499", price_text="₹499", price_value=499.0)
 
-        with patch.object(bot, "AI_FILTER_ENABLED", True),              patch.object(bot, "AI_CONSENT_CONFIRMED", True),              patch.object(bot, "AI_API_KEY", "dummy-key"),              patch.object(bot.ai_monitor, "get_targets", return_value=[{"id": "p", "role": "primary", "base_url": "https://x", "api_key": "k", "model": "m"}]),              patch.object(bot.ai_monitor, "is_on_cooldown", return_value=(False, 0)),              patch.object(bot, "_call_ai_endpoint_sync", return_value=(None, {}, {})):
+        with (
+            patch.object(bot, "AI_FILTER_ENABLED", True),
+            patch.object(bot, "AI_CONSENT_CONFIRMED", True),
+            patch.object(bot, "AI_API_KEY", "dummy-key"),
+            patch.object(
+                bot.ai_monitor,
+                "get_targets",
+                return_value=[{"id": "p", "role": "primary", "base_url": "https://x", "api_key": "k", "model": "m"}],
+            ),
+            patch.object(bot.ai_monitor, "is_on_cooldown", return_value=(False, 0)),
+            patch.object(bot.ai_monitor, "record_failure", return_value=(False, 60)),
+            patch.object(bot, "_call_ai_endpoint_sync", return_value=(None, {}, {})),
+        ):
             out = asyncio.run(bot._ai_judge_listings("canva", [a]))
         self.assertEqual(out[0].ai_status, "unavailable")
 
-        # 4-state separation: kept=verified, dropped=rejected, tail=unreviewed
         kept = bot._apply_ai_fallback([a, b], [c], {0})
         self.assertEqual(a.ai_status, "verified")
         self.assertEqual(b.ai_status, "rejected")
@@ -179,5 +190,4 @@ class TestRemediationPhase1PrivacyAccuracyAndEligibility(unittest.TestCase):
         self.assertFalse(bot.has_seller_offer_signal("I heard Netflix private account is available for ₹150", has_item_price=True))
         self.assertFalse(bot.has_seller_offer_signal("My friend said Canva Pro warranty costs ₹99", has_item_price=True))
         self.assertFalse(bot.has_seller_offer_signal("Is Spotify cheapest plan ₹80 worth buying?", has_item_price=True))
-        # Explicit seller-authorized WTS offer passes
         self.assertTrue(bot.has_seller_offer_signal("WTS Canva Pro 1m ₹99 DM to buy", has_item_price=True))
