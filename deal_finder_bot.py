@@ -650,19 +650,23 @@ BUYER_PATTERNS = [
     re.compile(r"\b(?:mujhe|mjhe|merko|mereko|mujhko)\b", re.IGNORECASE),
 ]
 
-SOFT_SELLER_PATTERNS = [
-    re.compile(
-        r"\b(?:available(?!\s*\?)|avail\b(?!\s*\?)|restocked|fresh\s+stock|bulk\s+available|"
-        r"warranty|replacement\s+warranty|full\s+warranty|on\s+your\s+mail|own\s+mail|"
-        r"private\s+account|shared\s+account|private\s+slot|trusted\s+seller|vouches?|proofs?|"
-        r"escrow\s+accepted|mm\s+accepted|upi\s*/?\s*crypto|payment\s+methods?|"
-        r"cheapest|lowest\s+price|best\s+rate|dm\s+fast|inbox\s+to\s+buy|grab\s+now|"
-        r"limited\s+stock|slot\s+available|upgrade\s+available|activation\s+available)\b",
-        re.IGNORECASE,
-    ),
-]
+EXPLICIT_SELLER_CTA_RE = re.compile(
+    r"\b(?:restocked|fresh\s+stock|bulk\s+available|trusted\s+seller|"
+    r"escrow\s+accepted|mm\s+accepted|dm\s+fast|inbox\s+to\s+buy|grab\s+now|"
+    r"slot\s+available|upgrade\s+available|activation\s+available)\b",
+    re.IGNORECASE,
+)
 
-SELLER_PATTERNS = [HARD_WTS_RE, *SOFT_SELLER_PATTERNS]
+CONVERSATION_CHATTER_RE = re.compile(
+    r"\b(?:i\s+heard|someone\s+said|my\s+friend|is\s+it\s+worth|worth\s+buying|"
+    r"should\s+i|does\s+it\s+work|just\s+saw|thinking\s+of\s+buying|"
+    r"anyone\s+know|can\s+i\s+get|how\s+much\s+is|review\s+of)\b",
+    re.IGNORECASE,
+)
+
+SOFT_SELLER_PATTERNS = [EXPLICIT_SELLER_CTA_RE]
+
+SELLER_PATTERNS = [HARD_WTS_RE, EXPLICIT_SELLER_CTA_RE]
 
 CASUAL_QUESTION_RE = re.compile(
     r"(?:"
@@ -726,6 +730,9 @@ def score_offer(text: str, has_item_price: bool) -> int:
     if PAST_TENSE_CHATTER_RE.search(cleaned) and not (has_hard_wts and is_rate_list):
         score -= 55
 
+    if CONVERSATION_CHATTER_RE.search(cleaned) and not (has_hard_wts and is_rate_list):
+        score -= 60
+
     stripped = text.strip()
     if stripped.endswith("?") and len(stripped) < 140 and not has_hard_wts:
         score -= 35
@@ -762,11 +769,18 @@ def is_buyer_message(text: str) -> bool:
 
 
 def has_seller_offer_signal(text: str, has_item_price: bool) -> bool:
-    """Requires positive weighted seller score AND an explicit seller/catalog signal (#11)."""
+    """
+    Publish only explicit seller-authorized offers (#11):
+      - Explicit HARD_WTS_RE, OR
+      - Structured multi-line rate list (3+ priced lines), OR
+      - Explicit commercial CTA paired with a verified item price (and no hearsay/chatter).
+    """
     has_hard_wts = bool(HARD_WTS_RE.search(text))
-    has_soft_seller = any(pat.search(text) for pat in SOFT_SELLER_PATTERNS)
+    has_explicit_cta = bool(EXPLICIT_SELLER_CTA_RE.search(text))
     is_rate_list = _count_priced_lines(text) >= 3
-    if not (has_hard_wts or has_soft_seller or is_rate_list):
+    if CONVERSATION_CHATTER_RE.search(text) and not (has_hard_wts or is_rate_list):
+        return False
+    if not (has_hard_wts or is_rate_list or (has_explicit_cta and has_item_price)):
         return False
     return score_offer(text, has_item_price=has_item_price) >= 20
 
@@ -940,6 +954,26 @@ def extract_price(text: str) -> tuple[Optional[str], Optional[float]]:
     return None, None
 
 
+def _count_distinct_prices(text: str) -> int:
+    """Counts distinct normalized prices in a single segment to detect ambiguous multi-price lines (#3)."""
+    found: set[tuple[str, float]] = set()
+    for m in SUFFIX_PRICE_RE.finditer(text):
+        token = m.group(3) or m.group(4)
+        res = _build_price_result(m.group(1), bool(m.group(2)), token, text, m.end())
+        if res:
+            found.add((res[0], round(res[1], 2)))
+    for m in PREFIX_PRICE_RE.finditer(text):
+        token = m.group(1) or m.group(2)
+        res = _build_price_result(m.group(3), bool(m.group(4)), token, text, m.end())
+        if res:
+            found.add((res[0], round(res[1], 2)))
+    for m in RS_PREFIX_RE.finditer(text):
+        res = _build_price_result(m.group(1), bool(m.group(2)), "rs", text, m.end())
+        if res:
+            found.add((res[0], round(res[1], 2)))
+    return len(found)
+
+
 def extract_username_from_text(text: str) -> Optional[str]:
     """
     Extracts seller's @username or t.me/username mentioned in the message text.
@@ -1012,12 +1046,17 @@ def _split_into_service_segments(text: str) -> list[str]:
         line = raw_line.strip()
         if not line:
             continue
-        if "|" in line:
-            parts = [p.strip() for p in line.split("|") if p.strip()]
-            priced_parts = sum(1 for p in parts if extract_price(p)[0] is not None)
-            if len(parts) >= 2 and priced_parts >= 2:
-                segments.extend(parts)
-                continue
+        split_done = False
+        for sep in ("|", ";", ","):
+            if sep in line:
+                parts = [p.strip() for p in line.split(sep) if p.strip()]
+                priced_parts = sum(1 for p in parts if extract_price(p)[0] is not None)
+                if len(parts) >= 2 and priced_parts >= 2:
+                    segments.extend(parts)
+                    split_done = True
+                    break
+        if split_done:
+            continue
         segments.append(line)
     return segments
 
@@ -1081,6 +1120,9 @@ def extract_matching_service(
             heading_ctx = segments[idx - 1]
 
         p_disp, p_val = extract_price(seg)
+        # #3: If a single segment carries 2+ distinct prices, price is ambiguous -> Price not specified
+        if p_disp is not None and _count_distinct_prices(seg) > 1:
+            p_disp, p_val = None, None
 
         if p_disp is not None and p_val is not None:
             local_ctx = f"{heading_ctx} {seg}".lower()
@@ -1656,6 +1698,69 @@ owner_alerts = OwnerAlertManager()
 ai_monitor = AIJudgeMonitor()
 
 
+_AI_PII_REDACT_RE = re.compile(
+    r"(?:@[a-zA-Z0-9_]{3,}|https?://\S+|t\.me/\S+|[\w.+-]+@[\w-]+\.[\w.-]+|\+?\d[\d\s\-()]{7,}\d)",
+    re.IGNORECASE,
+)
+
+
+def _redact_for_ai(text: str, max_len: int = 110) -> str:
+    """Strips handles, links, emails, and phone numbers before any AI payload construction (#1)."""
+    cleaned = _AI_PII_REDACT_RE.sub(" ", text or "")
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned[:max_len]
+
+
+def _sanitize_ai_query(raw_query: str) -> str:
+    """Sends only minimal normalized product/plan terms to AI, never buyer identity or raw PII (#1)."""
+    tg_q, tokens = parse_user_query(_redact_for_ai(raw_query, max_len=80))
+    if tokens:
+        return " ".join(tokens[:8])
+    return _redact_for_ai(tg_q or raw_query, max_len=60)
+
+
+def _build_ai_candidate_payload(idx: int, item: Listing) -> dict:
+    """
+    Minimum structured product attributes for AI review (#1):
+    Never includes raw_text, seller username, seller_id, seller_name, group_title, or message_link.
+    """
+    source_snippet = item.snippet or ""
+    return {
+        "id": idx,
+        "product_summary": _redact_for_ai(source_snippet, max_len=110),
+        "durations": sorted(_extract_plan_durations(source_snippet)),
+        "variants": sorted(_extract_plan_variants(source_snippet)),
+        "has_price": item.price_text is not None,
+        "price": item.price_text,
+    }
+
+
+def _validate_ai_service_label(label: Optional[str], item: Listing) -> Optional[str]:
+    """
+    Validates AI-produced display label (#3/#4/#10):
+      - Must not contain prices/currency assertions (prevents invented/conflicting prices in display text)
+      - Must not contain handles or URLs
+      - Must not introduce durations or variants absent from the verified source snippet
+    """
+    if not label:
+        return None
+    clean = re.sub(r"\s+", " ", str(label)).strip()[:60]
+    if not clean:
+        return None
+    if _AI_PII_REDACT_RE.search(clean):
+        return None
+    if extract_price(clean)[0] is not None or re.search(r"[₹$€£]|\b(?:rs|inr|usd|usdt|eur|gbp)\b", clean, re.I):
+        return None
+    src_text = f"{item.snippet or ''} {item.price_text or ''}"
+    ai_durs = _extract_plan_durations(clean)
+    if ai_durs and not ai_durs.issubset(_extract_plan_durations(src_text)):
+        return None
+    ai_vars = _extract_plan_variants(clean)
+    if ai_vars and not ai_vars.issubset(_extract_plan_variants(src_text)):
+        return None
+    return clean
+
+
 def _call_ai_endpoint_sync(
     query: str,
     items_payload: list[dict],
@@ -1666,17 +1771,14 @@ def _call_ai_endpoint_sync(
 ) -> tuple[Optional[dict[int, dict[str, Optional[str]]]], dict[str, str], dict]:
     url = f"{api_base_url.rstrip('/')}/chat/completions"
     system_prompt = (
-        "You are a strict marketplace search filter and listing refiner for Telegram posts. "
-        "Given a search query and candidate posts, return ONLY valid JSON: "
-        '{"items": [{"id": 0, "service": "2-5 word clean service", "price": "$10 or null"}]}. '
-        "Include ONLY genuine seller offers matching the requested product OR service "
-        "(accounts, subscriptions, panels, ban/removal, or unban/recovery when that matches the query). "
-        "Reject buyers (WTB/need/want/LF/buying), scam warnings, casual chatter, crypto/INR exchange spam (e.g. 1 USDT = 148 INR), or mismatched services. "
-        "For each kept item: "
-        "'service' must be 2-5 plain words describing ONLY what is being sold (no emojis, no @handles, no promo fluff like 'trusted/fast/dm'). "
-        "'price' must be the exact price string from the post (e.g. '$300', '₹499', '10 USDT') or null if not stated. Never guess a price."
+        "You are a strict marketplace search filter for structured product candidates. "
+        "Given normalized query terms and redacted product attributes, return ONLY valid JSON: "
+        '{"items": [{"id": 0, "service": "2-5 word plain product label"}]}. '
+        "Keep ONLY genuine seller offers matching the requested product or service. "
+        "Reject buyers, chatter, exchange spam, or mismatched products. "
+        "For 'service': 2-5 plain words describing ONLY the product (no prices, no currencies, no handles, no new plan claims)."
     )
-    user_payload = json.dumps({"query": query, "candidates": items_payload}, ensure_ascii=False)
+    user_payload = json.dumps({"query": _sanitize_ai_query(query), "candidates": items_payload}, ensure_ascii=False)
     body = json.dumps(
         {
             "model": model,
@@ -1710,34 +1812,46 @@ def _call_ai_endpoint_sync(
         return None, headers, usage
     parsed = json.loads(match.group(0))
 
+    if not isinstance(parsed, dict):
+        return None, headers, usage
+    valid_ids = {int(p["id"]) for p in items_payload if isinstance(p, dict) and isinstance(p.get("id"), int)}
     refined: dict[int, dict[str, Optional[str]]] = {}
     items = parsed.get("items")
     if isinstance(items, list):
         for entry in items:
             if not isinstance(entry, dict):
-                continue
+                return None, headers, usage
             raw_id = entry.get("id")
+            if isinstance(raw_id, bool):
+                return None, headers, usage
             if isinstance(raw_id, int):
                 eid = raw_id
             elif isinstance(raw_id, str) and raw_id.isdigit():
                 eid = int(raw_id)
             else:
-                continue
+                return None, headers, usage
+            if valid_ids and eid not in valid_ids:
+                return None, headers, usage
             svc = entry.get("service")
-            svc_clean = re.sub(r"\s+", " ", str(svc)).strip()[:60] if svc else None
-            prc = entry.get("price")
-            prc_clean = re.sub(r"\s+", " ", str(prc)).strip()[:24] if prc else None
-            if prc_clean and prc_clean.lower() in ("null", "none", "unpriced", "n/a", "dm", "dm for price"):
-                prc_clean = None
-            refined[eid] = {"service": svc_clean, "price": prc_clean}
+            svc_clean = re.sub(r"\s+", " ", str(svc)).strip()[:60] if isinstance(svc, str) and svc.strip() else None
+            refined[eid] = {"service": svc_clean, "price": None}
         return refined, headers, usage
 
     # Backward-compatible fallback if model returns {"keep_ids": [...]}
     keep_ids = parsed.get("keep_ids")
     if isinstance(keep_ids, list):
         for x in keep_ids:
-            if isinstance(x, int) or (isinstance(x, str) and x.isdigit()):
-                refined[int(x)] = {"service": None, "price": None}
+            if isinstance(x, bool):
+                return None, headers, usage
+            if isinstance(x, int):
+                eid = x
+            elif isinstance(x, str) and x.isdigit():
+                eid = int(x)
+            else:
+                return None, headers, usage
+            if valid_ids and eid not in valid_ids:
+                return None, headers, usage
+            refined[eid] = {"service": None, "price": None}
         return refined, headers, usage
 
     return None, headers, usage
@@ -1832,11 +1946,12 @@ def _extract_plan_variants(text: str) -> set[str]:
 
 
 def _is_exact_plan_match(item: Listing, query: str) -> bool:
+    """Compares ONLY source-verified snippet & price attributes; AI text cannot manufacture exact matches (#10)."""
     q_durs = _extract_plan_durations(query)
     q_vars = _extract_plan_variants(query)
     if not q_durs and not q_vars:
         return True
-    item_txt = f"{getattr(item, 'ai_service', '') or ''} {getattr(item, 'snippet', '') or ''} {getattr(item, 'price_text', '') or ''}"
+    item_txt = f"{getattr(item, 'snippet', '') or ''} {getattr(item, 'price_text', '') or ''}"
     if q_durs:
         item_durs = _extract_plan_durations(item_txt)
         if not (item_durs & q_durs):
@@ -1871,16 +1986,24 @@ def _mark_ai_status(items: list[Listing], status: str) -> list[Listing]:
 
 
 def _apply_ai_fallback(head: list, tail: list, keep_ids: set) -> list:
-    """Separate AI outcomes (#3): drop rejected head items; mark kept=verified, tail=unreviewed."""
-    kept = [item for i, item in enumerate(head) if i in keep_ids]
+    """Explicit 4-state AI outcome separation (#4): kept=verified, dropped=rejected, tail=unreviewed."""
+    kept: list[Listing] = []
+    rejected: list[Listing] = []
+    for i, item in enumerate(head):
+        if i in keep_ids:
+            kept.append(item)
+        else:
+            rejected.append(item)
     _mark_ai_status(kept, "verified")
+    _mark_ai_status(rejected, "rejected")
     _mark_ai_status(tail, "unreviewed")
     return kept + tail
 
 async def _ai_judge_listings(query: str, listings: list[Listing]) -> list[Listing]:
     if not listings:
         return listings
-    if not (AI_FILTER_ENABLED and AI_API_KEY):
+    # #1: Disable external AI unless explicitly enabled AND source/seller consent is confirmed
+    if not (AI_FILTER_ENABLED and AI_CONSENT_CONFIRMED and AI_API_KEY):
         return _mark_ai_status(listings, "unavailable")
 
     targets = ai_monitor.get_targets()
@@ -1890,15 +2013,8 @@ async def _ai_judge_listings(query: str, listings: list[Listing]) -> list[Listin
     ranked = _rank_listings_for_query(query, listings)
     head = ranked[:AI_MAX_CANDIDATES]
     tail = ranked[AI_MAX_CANDIDATES:]
-    payload = [
-        {
-            "id": i,
-            "snippet": item.snippet,
-            "price": item.price_text or "unpriced",
-            "context": item.raw_text[:260],
-        }
-        for i, item in enumerate(head)
-    ]
+    safe_query = _sanitize_ai_query(query)
+    payload = [_build_ai_candidate_payload(i, item) for i, item in enumerate(head)]
 
     for idx, target in enumerate(targets):
         on_cd, _ = ai_monitor.is_on_cooldown(target["id"])
@@ -1910,7 +2026,7 @@ async def _ai_judge_listings(query: str, listings: list[Listing]) -> list[Listin
             keep_ids, headers, usage = await asyncio.wait_for(
                 asyncio.to_thread(
                     _call_ai_endpoint_sync,
-                    query,
+                    safe_query,
                     payload,
                     api_base_url=target["base_url"],
                     api_key=target["api_key"],
@@ -1919,6 +2035,15 @@ async def _ai_judge_listings(query: str, listings: list[Listing]) -> list[Listin
                 timeout=AI_TIMEOUT_SECONDS + 0.5,
             )
             latency_ms = int((time.monotonic() - t0) * 1000)
+            if keep_ids is None:
+                ai_monitor.record_failure(
+                    target,
+                    status_code=None,
+                    headers=headers,
+                    error_text="Malformed or invalid AI JSON output",
+                )
+                logger.warning("AI judge (%s) returned invalid/malformed JSON; trying fallback.", target["model"])
+                continue
             low_warn = ai_monitor.record_success(
                 target,
                 headers,
@@ -1933,18 +2058,16 @@ async def _ai_judge_listings(query: str, listings: list[Listing]) -> list[Listin
                     low_warn,
                     cooldown_seconds=1800,
                 )
-            if keep_ids is None:
-                logger.warning("AI judge (%s) returned unparseable JSON; trying fallback.", target["model"])
-                continue
             for _cid, _meta in keep_ids.items():
                 if 0 <= _cid < len(head):
                     _it = head[_cid]
-                    if _meta.get("service"):
+                    validated_svc = _validate_ai_service_label(_meta.get("service"), _it)
+                    if validated_svc:
                         try:
-                            _it.ai_service = _meta["service"]
+                            _it.ai_service = validated_svc
                         except Exception:
                             pass
-                    # #2: Never allow AI to invent or overwrite item prices.
+                    # #3: Never allow AI to invent or overwrite item prices.
             return _apply_ai_fallback(head, tail, set(keep_ids.keys()))
 
         except urllib.error.HTTPError as exc:
@@ -2011,7 +2134,7 @@ async def _ai_judge_listings(query: str, listings: list[Listing]) -> list[Listin
         "Send /aistatus to view exact reset timers.",
         cooldown_seconds=900,
     )
-    return listings
+    return _mark_ai_status(listings, "unavailable")
 
 class RollingSellerStore:
     """
@@ -3139,13 +3262,9 @@ def _extract_best_snippet(
     return combined
 
 def _format_card(index: int, item: Listing) -> str:
-    ai_svc = (getattr(item, 'ai_service', '') or '').strip()
+    ai_svc = _validate_ai_service_label(getattr(item, 'ai_service', None), item) or ''
     matched_snip = (getattr(item, 'snippet', '') or '').strip()
-    smart_snippet = ai_svc or matched_snip or _extract_best_snippet(
-        getattr(item, 'raw_text', '') or '',
-        matched_snip,
-        preferred_price=item.price_text or '',
-    )
+    smart_snippet = ai_svc or matched_snip or "Seller offer"
     safe_name = html.escape(clean_snippet(item.seller_name, max_len=40))
     safe_uname = html.escape(item.username)
     safe_snippet = html.escape(clean_snippet(smart_snippet, max_len=175))
@@ -3157,7 +3276,9 @@ def _format_card(index: int, item: Listing) -> str:
 
     ai_status = getattr(item, 'ai_status', 'unreviewed')
     status_suffix = ""
-    if ai_status == "unreviewed":
+    if ai_status == "verified":
+        status_suffix = " • <i>AI verified</i>"
+    elif ai_status == "unreviewed":
         status_suffix = " • <i>Unreviewed</i>"
     elif ai_status == "unavailable":
         status_suffix = " • <i>AI unavailable</i>"

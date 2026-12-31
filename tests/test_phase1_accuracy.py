@@ -58,10 +58,11 @@ class TestPhase1AccuracyAndAITrust(unittest.TestCase):
             "model": "demo-model",
         }
         fake_ai_resp = ({0: {"service": "Canva Pro", "price": "$99"}}, {}, {})
-        with patch.object(bot, "AI_FILTER_ENABLED", True), \
+        with patch.object(bot, "AI_FILTER_ENABLED", True), patch.object(bot, "AI_CONSENT_CONFIRMED", True), \
              patch.object(bot, "AI_API_KEY", "k"), \
              patch.object(bot.ai_monitor, "get_targets", return_value=[fake_target]), \
              patch.object(bot.ai_monitor, "is_on_cooldown", return_value=(False, 0)), \
+             patch.object(bot.ai_monitor, "record_failure", return_value=(False, 60)), \
              patch.object(bot.ai_monitor, "record_success", return_value=None), \
              patch.object(bot, "_call_ai_endpoint_sync", return_value=fake_ai_resp):
             out = asyncio.run(bot._ai_judge_listings("canva", [item]))
@@ -107,3 +108,76 @@ class TestPhase1AccuracyAndAITrust(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestRemediationPhase1PrivacyAccuracyAndEligibility(unittest.TestCase):
+    def test_ai_disabled_when_consent_unconfirmed_and_payload_redacts_identity(self):
+        # #1: Unconfirmed consent disables AI and marks items unavailable
+        item = _make_listing(
+            snippet="Canva Pro 1 month @fictional_seller https://t.me/fictional_seller +91 9876543210",
+            raw_text="WTS Canva Pro 1m ₹99 contact @fictional_seller secret_buyer@example.com",
+            price_text="₹99",
+            price_value=99.0,
+        )
+        with patch.object(bot, "AI_FILTER_ENABLED", True),              patch.object(bot, "AI_CONSENT_CONFIRMED", False),              patch.object(bot, "AI_API_KEY", "dummy-key"):
+            out = asyncio.run(bot._ai_judge_listings("Canva Pro @buyer_handle", [item]))
+        self.assertEqual(out[0].ai_status, "unavailable")
+
+        # Payload sent to AI contains ONLY minimum redacted product attributes, never raw_text or seller identity
+        payload = bot._build_ai_candidate_payload(0, item)
+        serialized = str(payload)
+        self.assertNotIn("fictional_seller", serialized)
+        self.assertNotIn("9876543210", serialized)
+        self.assertNotIn("secret_buyer@example.com", serialized)
+        self.assertNotIn("raw_text", payload)
+        self.assertNotIn("context", payload)
+        self.assertEqual(payload["durations"], ["1m"])
+        self.assertEqual(payload["variants"], ["pro"])
+        self.assertNotIn("buyer_handle", bot._sanitize_ai_query("Canva Pro @buyer_handle"))
+
+    def test_ambiguous_multi_price_stays_unpriced_and_ai_cannot_assert_price_in_label(self):
+        # #3: Ambiguous single-segment multi-price must stay None (Price not specified)
+        extracted = bot.extract_matching_service("WTS Canva Pro ₹99 or ₹199", ["canva", "pro"])
+        self.assertIsNotNone(extracted)
+        _snip, p_text, p_val, _rel = extracted
+        self.assertIsNone(p_text)
+        self.assertIsNone(p_val)
+
+        # AI label containing invented price or unsupported duration is rejected by validator & card formatter
+        item = _make_listing(snippet="Canva Pro 1 month", raw_text="WTS Canva Pro 1 month", price_text=None, price_value=None)
+        item.ai_service = "Canva Pro 1 year ₹49"
+        self.assertIsNone(bot._validate_ai_service_label(item.ai_service, item))
+        card = bot._format_card(1, item)
+        self.assertIn("Price not specified", card)
+        self.assertNotIn("₹49", card)
+
+    def test_ai_malformed_output_marks_unavailable_and_rejected_items_marked_explicitly(self):
+        # #4: Malformed AI response fails over and marks all items unavailable (never verified or silently unreviewed)
+        a = _make_listing(snippet="Canva Pro 1m", raw_text="WTS Canva Pro 1m ₹99", price_text="₹99", price_value=99.0)
+        b = _make_listing(snippet="Random chatter", raw_text="WTS Random", price_text=None, price_value=None)
+        c = _make_listing(snippet="Canva Pro 1y", raw_text="WTS Canva Pro 1y ₹499", price_text="₹499", price_value=499.0)
+
+        with patch.object(bot, "AI_FILTER_ENABLED", True),              patch.object(bot, "AI_CONSENT_CONFIRMED", True),              patch.object(bot, "AI_API_KEY", "dummy-key"),              patch.object(bot.ai_monitor, "get_targets", return_value=[{"id": "p", "role": "primary", "base_url": "https://x", "api_key": "k", "model": "m"}]),              patch.object(bot.ai_monitor, "is_on_cooldown", return_value=(False, 0)),              patch.object(bot, "_call_ai_endpoint_sync", return_value=(None, {}, {})):
+            out = asyncio.run(bot._ai_judge_listings("canva", [a]))
+        self.assertEqual(out[0].ai_status, "unavailable")
+
+        # 4-state separation: kept=verified, dropped=rejected, tail=unreviewed
+        kept = bot._apply_ai_fallback([a, b], [c], {0})
+        self.assertEqual(a.ai_status, "verified")
+        self.assertEqual(b.ai_status, "rejected")
+        self.assertEqual(c.ai_status, "unreviewed")
+        self.assertEqual(kept, [a, c])
+
+    def test_plan_comparison_ignores_ai_invented_duration_and_variant(self):
+        # #10: AI-generated service cannot promote a 1m offer to an exact 1y 4K match
+        item = _make_listing(snippet="Netflix HD 1 month", raw_text="WTS Netflix HD 1 month ₹150", price_text="₹150", price_value=150.0)
+        item.ai_service = "Netflix 4K 1 year"
+        self.assertFalse(bot._is_exact_plan_match(item, "Netflix 4K 1 year"))
+
+    def test_ordinary_conversation_with_soft_words_never_promoted_to_listing(self):
+        # #11: Casual conversation mentioning price + soft words must be rejected
+        self.assertFalse(bot.has_seller_offer_signal("I heard Netflix private account is available for ₹150", has_item_price=True))
+        self.assertFalse(bot.has_seller_offer_signal("My friend said Canva Pro warranty costs ₹99", has_item_price=True))
+        self.assertFalse(bot.has_seller_offer_signal("Is Spotify cheapest plan ₹80 worth buying?", has_item_price=True))
+        # Explicit seller-authorized WTS offer passes
+        self.assertTrue(bot.has_seller_offer_signal("WTS Canva Pro 1m ₹99 DM to buy", has_item_price=True))
