@@ -1121,36 +1121,55 @@ def _text_fingerprint(text: str) -> str:
 
 def deduplicate_and_rank(listings: list[Listing]) -> list[Listing]:
     """
-    Keeps 1 best post per seller/username/copy-pasted offer (preferring the newest PRICED
-    offer over newer unpriced bumps), then sorts strictly Low-to-High by normalized price.
+    Deduplicates identical reposts/bumps from the SAME seller while preserving:
+      - Distinct sellers even when offer text is similar or identical (#9)
+      - Distinct plans/prices from the same seller (#9)
+    Prefers the newest priced offer when the same seller reposts the exact same listing.
     """
-    listings.sort(
+    ordered = sorted(
+        listings,
         key=lambda item: (
             0 if item.price_value is not None else 1,
             -item.posted_at.timestamp(),
-        )
+        ),
     )
 
-    seen_sellers: set[int] = set()
-    seen_usernames: set[str] = set()
-    seen_fingerprints: set[str] = set()
+    seen_exact: set[tuple[str, str, str]] = set()
+    seen_seller_fp: set[tuple[str, str]] = set()
     unique: list[Listing] = []
 
-    for item in listings:
+    for item in ordered:
         fp = _text_fingerprint(item.snippet)
-        uname_key = item.username.lower()
-
-        if uname_key in seen_usernames:
-            continue
-        if item.seller_id > 0 and item.seller_id in seen_sellers:
-            continue
-        if fp in seen_fingerprints:
-            continue
-
-        seen_usernames.add(uname_key)
+        uname_key = (item.username or "").strip().lower()
+        seller_keys = []
         if item.seller_id > 0:
-            seen_sellers.add(item.seller_id)
-        seen_fingerprints.add(fp)
+            seller_keys.append(f"id:{item.seller_id}")
+        if uname_key:
+            seller_keys.append(f"u:{uname_key}")
+        if not seller_keys:
+            seller_keys.append("anon")
+
+        price_key = (
+            f"v:{round(item.price_value, 2)}"
+            if item.price_value is not None
+            else ((item.price_text or "").strip().lower() or "unpriced")
+        )
+
+        # Duplicate if same seller reposted exact same snippet+price, or unpriced bump of priced snippet
+        is_dup = False
+        for sk in seller_keys:
+            if (sk, fp, price_key) in seen_exact:
+                is_dup = True
+                break
+            if price_key == "unpriced" and (sk, fp) in seen_seller_fp:
+                is_dup = True
+                break
+        if is_dup:
+            continue
+
+        for sk in seller_keys:
+            seen_exact.add((sk, fp, price_key))
+            seen_seller_fp.add((sk, fp))
         unique.append(item)
 
     unique.sort(
@@ -1749,19 +1768,73 @@ def _rank_listings_for_query(query: str, listings: list[Listing]) -> list[Listin
 
 
 
+_PLAN_VARIANT_TOKENS = {
+    "4k", "uhd", "hd", "pro", "plus", "team", "business", "enterprise",
+    "family", "individual", "private", "shared", "student", "edu", "premium",
+}
+
+
+def _extract_plan_durations(text: str) -> set[str]:
+    low = (text or "").lower()
+    durs: set[str] = set()
+    for m in re.finditer(r"\b(\d+)\s*(y|yr|yrs|year|years)\b", low):
+        durs.add(f"{int(m.group(1))}y")
+    for m in re.finditer(r"\b(\d+)\s*(m|mo|mos|mon|month|months)\b", low):
+        n = int(m.group(1))
+        durs.add("1y" if n == 12 else f"{n}m")
+    for m in re.finditer(r"\b(\d+)\s*(w|wk|wks|week|weeks)\b", low):
+        durs.add(f"{int(m.group(1))}w")
+    for m in re.finditer(r"\b(\d+)\s*(d|day|days)\b", low):
+        n = int(m.group(1))
+        if n == 30:
+            durs.add("1m")
+        elif n == 7:
+            durs.add("1w")
+        else:
+            durs.add(f"{n}d")
+    if re.search(r"\b(?:yearly|annual|annually)\b", low):
+        durs.add("1y")
+    if re.search(r"\bmonthly\b", low):
+        durs.add("1m")
+    if re.search(r"\bweekly\b", low):
+        durs.add("1w")
+    if re.search(r"\bdaily\b", low):
+        durs.add("1d")
+    if re.search(r"\b(?:lifetime|permanent|forever)\b", low):
+        durs.add("lifetime")
+    return durs
+
+
+def _extract_plan_variants(text: str) -> set[str]:
+    tokens = set(re.findall(r"[a-z0-9]+", (text or "").lower()))
+    return tokens & _PLAN_VARIANT_TOKENS
+
+
+def _is_exact_plan_match(item: Listing, query: str) -> bool:
+    q_durs = _extract_plan_durations(query)
+    q_vars = _extract_plan_variants(query)
+    if not q_durs and not q_vars:
+        return True
+    item_txt = f"{getattr(item, 'ai_service', '') or ''} {getattr(item, 'snippet', '') or ''} {getattr(item, 'price_text', '') or ''}"
+    if q_durs:
+        item_durs = _extract_plan_durations(item_txt)
+        if not (item_durs & q_durs):
+            return False
+    if q_vars:
+        item_vars = _extract_plan_variants(item_txt)
+        if not q_vars.issubset(item_vars):
+            return False
+    return True
+
+
 def _sort_listings_by_price_and_plan(items: list, query: str = "") -> list:
-    q_durs = set(re.findall(r"\b\d+[mywd]\b", (query or "").lower()))
-    def _plan_rank(it) -> int:
-        if not q_durs:
-            return 1
-        txt = f"{getattr(it, 'snippet', '')} {getattr(it, 'price_text', '')}".lower()
-        return 0 if any(d in txt for d in q_durs) else 1
+    has_plan_filter = bool(_extract_plan_durations(query) or _extract_plan_variants(query))
     return sorted(
         items,
         key=lambda it: (
+            0 if (not has_plan_filter or _is_exact_plan_match(it, query)) else 1,
             0 if getattr(it, 'price_value', None) is not None else 1,
             getattr(it, 'price_value', None) if getattr(it, 'price_value', None) is not None else float('inf'),
-            _plan_rank(it),
             -getattr(it, 'posted_at').timestamp() if getattr(it, 'posted_at', None) else 0.0,
         ),
     )
@@ -2796,7 +2869,47 @@ def format_about(active_sessions: int = 0, total_groups: int = 0) -> tuple[str, 
     return text, keyboard
 
 
+PUBLIC_COMMANDS: tuple[tuple[str, str], ...] = (
+    ("/start", "Open home screen"),
+    ("/help", "View search guide & commands"),
+    ("/about", "About this bot"),
+)
+KNOWN_COMMAND_NAMES: frozenset[str] = frozenset(
+    {"start", "about", "help", "status", "sync", "aistatus", "testalert"}
+)
+
+
+def extract_slash_command(text: str) -> Optional[str]:
+    """Returns normalized command name (without leading / or @bot) if text is a slash command."""
+    s = (text or "").strip()
+    if not s.startswith("/"):
+        return None
+    token = s.split(None, 1)[0][1:]
+    cmd = token.split("@", 1)[0].strip().lower()
+    return cmd or ""
+
+
+def format_unknown_command(raw_text: str) -> tuple[str, InlineKeyboardMarkup]:
+    cmd = extract_slash_command(raw_text) or ""
+    shown = f"/{cmd}" if cmd else "/"
+    safe_cmd = html.escape(shown)
+    cmds_block = "\n".join(f"{c} — {desc}" for c, desc in PUBLIC_COMMANDS)
+    text = (
+        f"<b>❓ Unknown command:</b> <code>{safe_cmd}</code>\n"
+        "<blockquote>This command is not supported. Send a product keyword to search, or use a supported command below.</blockquote>\n\n"
+        f"<pre>COMMANDS\n──────────────────────────\n{cmds_block}</pre>"
+    )
+    keyboard = InlineKeyboardMarkup(
+        [[
+            InlineKeyboardButton("📖 Help & Guide", callback_data="ui:guide"),
+            InlineKeyboardButton("🏠 Home", callback_data="ui:home"),
+        ]]
+    )
+    return text, keyboard
+
+
 def format_guide() -> tuple[str, InlineKeyboardMarkup]:
+    cmds_block = "\n".join(f"▸ {c} — {desc}" for c, desc in PUBLIC_COMMANDS)
     text = (
         f"<b>{_e('book', '📖')} Search Guide</b>\n"
         "<blockquote>Get the sharpest rates in 3 quick steps.</blockquote>\n\n"
@@ -2805,6 +2918,9 @@ def format_guide() -> tuple[str, InlineKeyboardMarkup]:
         "1. Send a keyword (e.g. ChatGPT 1m)\n"
         "2. Compare sorted seller rates\n"
         "3. Tap @username to deal directly\n\n"
+        "COMMANDS\n"
+        "──────────────────────────\n"
+        f"{cmds_block}\n\n"
         "PRO TIPS\n"
         "──────────────────────────\n"
         "▸ Keep queries short (Netflix, Canva)\n"
@@ -2975,17 +3091,79 @@ def _format_card(index: int, item: Listing) -> str:
         f"</blockquote>"
     )
 
-def format_results_page(session: SearchSession, page: int) -> tuple[str, InlineKeyboardMarkup]:
-    total = len(session.listings)
-    total_pages = max(1, math.ceil(total / RESULTS_PER_PAGE))
-    page = max(1, min(page, total_pages))
+def _build_result_pages(
+    listings: list[Listing],
+    query: str,
+    *,
+    per_page: int = RESULTS_PER_PAGE,
+    max_chars: int = 3950,
+    header_reserve: int = 220,
+) -> list[list[tuple[int, Listing, str, Optional[str]]]]:
+    """
+    Dynamically paginates sorted listings so every eligible item appears on exactly one page
+    without skipping or repeating entries (#4), and tags exact vs alternative plan sections (#10).
+    Returns pages of tuples: (1-based index, item, rendered_card, section_tag).
+    """
+    if not listings:
+        return [[]]
 
+    has_plan_filter = bool(_extract_plan_durations(query) or _extract_plan_variants(query))
+    exact_flags = [_is_exact_plan_match(it, query) for it in listings]
+    show_sections = has_plan_filter and any(not f for f in exact_flags)
+
+    pages: list[list[tuple[int, Listing, str, Optional[str]]]] = []
+    current_page: list[tuple[int, Listing, str, Optional[str]]] = []
+    running_len = header_reserve
+    last_section: Optional[str] = None
+
+    for idx, (item, is_exact) in enumerate(zip(listings, exact_flags), start=1):
+        card = _format_card(idx, item)
+        sec_tag = ("exact" if is_exact else "alt") if show_sections else None
+        sec_header_len = 48 if (sec_tag and sec_tag != last_section) else 0
+
+        would_overflow_count = len(current_page) >= max(1, per_page)
+        would_overflow_chars = bool(current_page) and (running_len + sec_header_len + len(card) + 2 > max_chars)
+
+        if would_overflow_count or would_overflow_chars:
+            pages.append(current_page)
+            current_page = []
+            running_len = header_reserve
+            last_section = None
+            sec_header_len = 48 if sec_tag else 0
+
+        current_page.append((idx, item, card, sec_tag))
+        running_len += sec_header_len + len(card) + 2
+        last_section = sec_tag
+
+    if current_page:
+        pages.append(current_page)
+    return pages
+
+
+def format_results_page(
+    session: SearchSession,
+    page: int,
+    *,
+    per_page: int = RESULTS_PER_PAGE,
+    max_chars: int = 3950,
+) -> tuple[str, InlineKeyboardMarkup]:
     session.listings = _sort_listings_by_price_and_plan(session.listings, session.query)
-    start = (page - 1) * RESULTS_PER_PAGE
-    chunk = session.listings[start : start + RESULTS_PER_PAGE]
-
+    total = len(session.listings)
     safe_q = html.escape(clean_snippet(session.query, max_len=60))
-    ttl_mins = max(1, CACHE_TTL_SECONDS // 60)
+
+    header_probe = (
+        f"<b>{_e('bolt', '⚡')} Deals • {safe_q}</b>\n"
+        f"<pre>Sellers : {total} | Sort : Low → High | Page 999/999</pre>\n"
+    )
+    pages = _build_result_pages(
+        session.listings,
+        session.query,
+        per_page=per_page,
+        max_chars=max_chars,
+        header_reserve=len(header_probe) + 16,
+    )
+    total_pages = max(1, len(pages))
+    page = max(1, min(page, total_pages))
 
     header = (
         f"<b>{_e('bolt', '⚡')} Deals • {safe_q}</b>\n"
@@ -2993,17 +3171,18 @@ def format_results_page(session: SearchSession, page: int) -> tuple[str, InlineK
     )
     footer = ""
 
-    # Guard against Telegram's 4096-character HTML message limit
-    card_parts: list[str] = []
-    running_len = len(header) + len(footer)
-    for i, item in enumerate(chunk):
-        card = _format_card(start + i + 1, item)
-        if running_len + len(card) + 2 > 3950 and card_parts:
-            break
-        card_parts.append(card)
-        running_len += len(card) + 2
+    parts: list[str] = []
+    active_section: Optional[str] = None
+    for _idx, _item, card, sec_tag in pages[page - 1]:
+        if sec_tag and sec_tag != active_section:
+            if sec_tag == "exact":
+                parts.append("<b>✅ Exact Plan Matches</b>")
+            else:
+                parts.append("<b>🔀 Other Plans / Alternatives</b>")
+            active_section = sec_tag
+        parts.append(card)
 
-    cards = "\n".join(card_parts)
+    cards = "\n".join(parts)
 
     nav_row: list[InlineKeyboardButton] = []
     if page > 1:
@@ -3556,6 +3735,16 @@ def register_handlers(bot: Client, pool: WorkerPool, cache: EphemeralCache) -> N
         if not message.from_user or message.from_user.is_bot or not message.text:
             return
         query = message.text.strip()
+        if query.startswith("/"):
+            text, keyboard = format_unknown_command(query)
+            await _send_rich_html(
+                message._client,
+                message.chat.id,
+                text,
+                reply_to_message_id=message.id,
+                reply_markup=keyboard,
+            )
+            return
         if len(query) < 2:
             await message.reply_text(
                 "<blockquote>Thoda clear keyword likho (at least 2 characters).</blockquote>",
