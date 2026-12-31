@@ -64,3 +64,48 @@ class TestPhase0ConfigValidation(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestRemediationPhase0ConfigAndAdmin(unittest.TestCase):
+    def test_env_example_has_blank_admin_ids_and_valid_lookback(self):
+        from pathlib import Path
+        content = Path(".env.example").read_text(encoding="utf-8")
+        lines = [ln.strip() for ln in content.splitlines() if ln.strip() and not ln.strip().startswith("#")]
+        self.assertIn("ADMIN_IDS=", lines)
+        self.assertFalse(any(ln.startswith("ADMIN_IDS=") and len(ln) > len("ADMIN_IDS=") for ln in lines))
+        self.assertIn("LOOKBACK_HOURS=12", lines)
+
+    def test_duplicate_and_malformed_admin_ids_rejected_and_empty_denies_all(self):
+        for bad in ("111111,111111", "111111,,222222", ",111111", "111111,", "0"):
+            with self.assertRaises(ValueError) as ctx:
+                bot.validate_config_env(_valid_env(ADMIN_IDS=bad))
+            self.assertIn("ADMIN_IDS", str(ctx.exception))
+
+        self.assertFalse(bot.is_admin_user(123456789, admin_ids=[]))
+        self.assertFalse(bot.is_admin_user(None, admin_ids=[111111]))
+        self.assertFalse(bot.is_admin_user(222222, admin_ids=[111111]))
+        self.assertTrue(bot.is_admin_user(111111, admin_ids=[111111]))
+
+    def test_all_numeric_and_float_knobs_validated_and_non_finite_safe(self):
+        for key, bad in (
+            ("MAX_CONCURRENT_CHATS", "0"),
+            ("MAX_CONCURRENT_CHATS", "99"),
+            ("RESULTS_PER_PAGE", "11"),
+            ("USER_COOLDOWN_SECONDS", "abc"),
+            ("CHAT_SCAN_TIMEOUT_SECONDS", "nan"),
+            ("LIVE_SEARCH_TIMEOUT_SECONDS", "inf"),
+            ("USD_TO_INR_RATE", "-5"),
+            ("AI_TIMEOUT_SECONDS", "inf"),
+            ("AI_CONSENT_CONFIRMED", "maybe"),
+            ("SUPPORT_GROUP_URL", "ftp://bad"),
+        ):
+            with self.assertRaises(ValueError) as ctx:
+                bot.validate_config_env(_valid_env(**{key: bad}))
+            self.assertIn(key, str(ctx.exception))
+
+        # Module-level _env_int / _env_float must not raise OverflowError on inf/nan
+        import os
+        from unittest.mock import patch
+        with patch.dict(os.environ, {"TEST_INT_INF": "inf", "TEST_FLT_NAN": "nan"}):
+            self.assertEqual(bot._env_int("TEST_INT_INF", 7), 7)
+            self.assertEqual(bot._env_float("TEST_FLT_NAN", 2.5), 2.5)

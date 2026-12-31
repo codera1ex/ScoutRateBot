@@ -72,63 +72,13 @@ logger = logging.getLogger("deal_finder")
 # =============================================================================
 
 MAX_LOOKBACK_HOURS = 12
-try:
-    GROUP_SYNC_INTERVAL_SECONDS: int = max(60, int(os.getenv("GROUP_SYNC_INTERVAL_SECONDS") or "600"))
-except ValueError:
-    GROUP_SYNC_INTERVAL_SECONDS = 600
 
 
 def _env_bool(name: str, default: bool = False) -> bool:
     raw = os.getenv(name)
-    if raw is None:
+    if raw is None or not raw.strip():
         return default
     return raw.strip().lower() in {"1", "true", "yes", "on"}
-
-
-AI_FILTER_ENABLED: bool = _env_bool("AI_FILTER_ENABLED", False)
-AI_API_BASE_URL: str = (os.getenv("AI_API_BASE_URL") or "https://openrouter.ai/api/v1").strip().rstrip("/")
-AI_API_KEY: str = (os.getenv("AI_API_KEY") or "").strip()
-AI_MODEL: str = (os.getenv("AI_MODEL") or "meta-llama/llama-3.1-8b-instruct:free").strip()
-try:
-    AI_TIMEOUT_SECONDS: float = max(1.0, min(15.0, float(os.getenv("AI_TIMEOUT_SECONDS") or "4.0")))
-except ValueError:
-    AI_TIMEOUT_SECONDS = 4.0
-try:
-    AI_MAX_CANDIDATES: int = max(1, min(30, int(os.getenv("AI_MAX_CANDIDATES") or "20")))
-except ValueError:
-    AI_MAX_CANDIDATES = 20
-
-ROLLING_CACHE_ENABLED: bool = _env_bool("ROLLING_CACHE_ENABLED", True)
-SELLER_DB_PATH: str = (os.getenv("SELLER_DB_PATH") or "data/seller_cache.db").strip()
-try:
-    LIVE_FALLBACK_MAX_GROUPS: int = max(0, int(os.getenv("LIVE_FALLBACK_MAX_GROUPS") or "40"))
-except ValueError:
-    LIVE_FALLBACK_MAX_GROUPS = 40
-try:
-    LIVE_FALLBACK_MIN_RESULTS: int = max(1, int(os.getenv("LIVE_FALLBACK_MIN_RESULTS") or "5"))
-except ValueError:
-    LIVE_FALLBACK_MIN_RESULTS = 5
-try:
-    DB_PRUNE_INTERVAL_SECONDS: int = max(60, int(os.getenv("DB_PRUNE_INTERVAL_SECONDS") or "900"))
-except ValueError:
-    DB_PRUNE_INTERVAL_SECONDS = 900
-
-AI_BACKUP_MODELS: list[str] = [
-    m.strip()
-    for m in (os.getenv("AI_BACKUP_MODELS") or "openai/gpt-oss-20b,qwen/qwen3.8-27b").split(",")
-    if m.strip()
-]
-AI_BACKUP_API_BASE_URL: str = (os.getenv("AI_BACKUP_API_BASE_URL") or "").strip().rstrip("/")
-AI_BACKUP_API_KEY: str = (os.getenv("AI_BACKUP_API_KEY") or "").strip()
-AI_BACKUP_API_MODEL: str = (os.getenv("AI_BACKUP_API_MODEL") or "").strip()
-try:
-    OWNER_ALERT_COOLDOWN_SECONDS: int = max(30, int(os.getenv("OWNER_ALERT_COOLDOWN_SECONDS") or "300"))
-except ValueError:
-    OWNER_ALERT_COOLDOWN_SECONDS = 300
-try:
-    AI_LOW_QUOTA_PCT: int = max(1, min(50, int(os.getenv("AI_LOW_QUOTA_PCT") or "10")))
-except ValueError:
-    AI_LOW_QUOTA_PCT = 10
 
 
 def _env_int(
@@ -141,10 +91,11 @@ def _env_int(
     if raw is None or not raw.strip():
         val = default
     else:
-        try:
-            val = int(float(raw.strip()))
-        except (ValueError, TypeError):
-            logger.warning("Invalid integer for %s=%r; using default %d.", name, raw, default)
+        s = raw.strip()
+        if re.fullmatch(r"[+-]?\d+", s):
+            val = int(s)
+        else:
+            logger.warning("Invalid integer for %s=%r; using default %d until startup validation.", name, raw, default)
             val = default
     if min_val is not None:
         val = max(min_val, val)
@@ -167,8 +118,8 @@ def _env_float(
             val = float(raw.strip())
             if not math.isfinite(val):
                 raise ValueError("non-finite")
-        except (ValueError, TypeError):
-            logger.warning("Invalid float for %s=%r; using default %s.", name, raw, default)
+        except (ValueError, TypeError, OverflowError):
+            logger.warning("Invalid float for %s=%r; using default %s until startup validation.", name, raw, default)
             val = default
     if min_val is not None:
         val = max(min_val, val)
@@ -196,11 +147,50 @@ def _parse_target_groups(raw: str) -> list[int | str]:
 
 def _parse_admin_ids(raw: str) -> list[int]:
     admins: list[int] = []
+    seen: set[int] = set()
     for item in raw.split(","):
         s = item.strip()
         if re.fullmatch(r"\d+", s):
-            admins.append(int(s))
+            uid = int(s)
+            if uid > 0 and uid not in seen:
+                seen.add(uid)
+                admins.append(uid)
     return admins
+
+
+def is_admin_user(user_id: Optional[int], admin_ids: Optional[list[int]] = None) -> bool:
+    """Fail-closed admin authorization check (#2/#6): empty list denies everyone."""
+    if user_id is None or not isinstance(user_id, int) or user_id <= 0:
+        return False
+    allowed = ADMIN_IDS if admin_ids is None else admin_ids
+    return bool(allowed) and user_id in allowed
+
+
+GROUP_SYNC_INTERVAL_SECONDS: int = _env_int("GROUP_SYNC_INTERVAL_SECONDS", 600, min_val=60)
+AI_FILTER_ENABLED: bool = _env_bool("AI_FILTER_ENABLED", False)
+AI_CONSENT_CONFIRMED: bool = _env_bool("AI_CONSENT_CONFIRMED", False)
+AI_API_BASE_URL: str = (os.getenv("AI_API_BASE_URL") or "https://openrouter.ai/api/v1").strip().rstrip("/")
+AI_API_KEY: str = (os.getenv("AI_API_KEY") or "").strip()
+AI_MODEL: str = (os.getenv("AI_MODEL") or "meta-llama/llama-3.1-8b-instruct:free").strip()
+AI_TIMEOUT_SECONDS: float = _env_float("AI_TIMEOUT_SECONDS", 4.0, min_val=1.0, max_val=15.0)
+AI_MAX_CANDIDATES: int = _env_int("AI_MAX_CANDIDATES", 20, min_val=1, max_val=30)
+
+ROLLING_CACHE_ENABLED: bool = _env_bool("ROLLING_CACHE_ENABLED", True)
+SELLER_DB_PATH: str = (os.getenv("SELLER_DB_PATH") or "data/seller_cache.db").strip()
+LIVE_FALLBACK_MAX_GROUPS: int = _env_int("LIVE_FALLBACK_MAX_GROUPS", 40, min_val=0)
+LIVE_FALLBACK_MIN_RESULTS: int = _env_int("LIVE_FALLBACK_MIN_RESULTS", 5, min_val=1)
+DB_PRUNE_INTERVAL_SECONDS: int = _env_int("DB_PRUNE_INTERVAL_SECONDS", 900, min_val=60)
+
+AI_BACKUP_MODELS: list[str] = [
+    m.strip()
+    for m in (os.getenv("AI_BACKUP_MODELS") or "openai/gpt-oss-20b,qwen/qwen3.8-27b").split(",")
+    if m.strip()
+]
+AI_BACKUP_API_BASE_URL: str = (os.getenv("AI_BACKUP_API_BASE_URL") or "").strip().rstrip("/")
+AI_BACKUP_API_KEY: str = (os.getenv("AI_BACKUP_API_KEY") or "").strip()
+AI_BACKUP_API_MODEL: str = (os.getenv("AI_BACKUP_API_MODEL") or "").strip()
+OWNER_ALERT_COOLDOWN_SECONDS: int = _env_int("OWNER_ALERT_COOLDOWN_SECONDS", 300, min_val=30)
+AI_LOW_QUOTA_PCT: int = _env_int("AI_LOW_QUOTA_PCT", 10, min_val=1, max_val=50)
 
 
 API_ID = _env_int("API_ID", 0, min_val=0)
@@ -3661,7 +3651,7 @@ def register_handlers(bot: Client, pool: WorkerPool, cache: EphemeralCache) -> N
 
     def _is_admin(user_id: int) -> bool:
         # Strict default-deny: if ADMIN_IDS is empty, admin commands stay disabled
-        return bool(ADMIN_IDS) and user_id in ADMIN_IDS
+        return is_admin_user(user_id)
 
     def _check_cooldown(user_id: int) -> float:
         now = time.monotonic()
@@ -4022,15 +4012,24 @@ def validate_config_env(env: Optional[dict[str, str]] = None) -> None:
     if not sessions:
         errors.append("SESSION_STRINGS: at least one Pyrogram session string is required")
 
-    # 2. Admin IDs (#6: empty allowed = default-deny; if provided, every entry must be a positive int)
-    raw_admins = _get("ADMIN_IDS")
-    if raw_admins:
-        for item in raw_admins.split(","):
-            s = item.strip()
-            if not s:
-                continue
-            if not re.fullmatch(r"\d+", s) or int(s) <= 0:
-                errors.append(f"ADMIN_IDS: invalid user ID {s!r} (must be positive integer)")
+    # 2. Admin & Owner IDs (#2/#6: empty allowed = default-deny; reject malformed, non-positive, empty segments, duplicates)
+    for id_env_name in ("ADMIN_IDS", "OWNER_ID"):
+        raw_ids = _get(id_env_name)
+        if raw_ids:
+            seen_ids: set[int] = set()
+            for item in raw_ids.split(","):
+                s = item.strip()
+                if not s:
+                    errors.append(f"{id_env_name}: malformed empty entry in {raw_ids!r}")
+                    continue
+                if not re.fullmatch(r"\d+", s) or int(s) <= 0:
+                    errors.append(f"{id_env_name}: invalid user ID {s!r} (must be positive integer)")
+                    continue
+                uid = int(s)
+                if uid in seen_ids:
+                    errors.append(f"{id_env_name}: duplicate user ID {uid}")
+                else:
+                    seen_ids.add(uid)
 
     # 3. Target groups (empty allowed = auto-sync; if provided, validate each entry)
     raw_groups = _get("TARGET_GROUPS")
@@ -4038,6 +4037,7 @@ def validate_config_env(env: Optional[dict[str, str]] = None) -> None:
         for item in raw_groups.split(","):
             g = item.strip()
             if not g:
+                errors.append(f"TARGET_GROUPS: malformed empty entry in {raw_groups!r}")
                 continue
             if re.fullmatch(r"-?\d+", g):
                 continue
@@ -4045,10 +4045,13 @@ def validate_config_env(env: Optional[dict[str, str]] = None) -> None:
             if not re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_]{3,31}", cleaned):
                 errors.append(f"TARGET_GROUPS: invalid group identifier {g!r}")
 
-    # 4. Strict integer range checks (when explicitly set)
+    # 4. Strict integer range checks for ALL integer knobs (#12)
     int_specs = [
         ("LOOKBACK_HOURS", 1, MAX_LOOKBACK_HOURS),
         ("CACHE_TTL_SECONDS", 30, 3600),
+        ("MAX_CONCURRENT_CHATS", 1, 25),
+        ("RESULTS_PER_PAGE", 1, 10),
+        ("USER_COOLDOWN_SECONDS", 1, 120),
         ("GROUP_SYNC_INTERVAL_SECONDS", 60, None),
         ("DB_PRUNE_INTERVAL_SECONDS", 60, None),
         ("LIVE_FALLBACK_MAX_GROUPS", 0, None),
@@ -4061,7 +4064,7 @@ def validate_config_env(env: Optional[dict[str, str]] = None) -> None:
         raw = _get(name)
         if not raw:
             continue
-        if not re.fullmatch(r"-?\d+", raw):
+        if not re.fullmatch(r"[+-]?\d+", raw):
             errors.append(f"{name}: must be an integer (got {raw!r})")
             continue
         val = int(raw)
@@ -4070,28 +4073,37 @@ def validate_config_env(env: Optional[dict[str, str]] = None) -> None:
         elif max_v is not None and val > max_v:
             errors.append(f"{name}: must be <= {max_v} (got {val})")
 
-    # 5. Strict float range checks
-    raw_ai_timeout = _get("AI_TIMEOUT_SECONDS")
-    if raw_ai_timeout:
+    # 5. Strict finite float range checks for ALL float knobs (#12)
+    float_specs = [
+        ("AI_TIMEOUT_SECONDS", 1.0, 15.0),
+        ("CHAT_SCAN_TIMEOUT_SECONDS", 1.0, 30.0),
+        ("LIVE_SEARCH_TIMEOUT_SECONDS", 3.0, 60.0),
+        ("USD_TO_INR_RATE", 1.0, 10000.0),
+    ]
+    for fname, min_f, max_f in float_specs:
+        raw_f = _get(fname)
+        if not raw_f:
+            continue
         try:
-            tval = float(raw_ai_timeout)
-            if not math.isfinite(tval):
+            fval = float(raw_f)
+            if not math.isfinite(fval):
                 raise ValueError("non-finite")
-            if tval < 1.0 or tval > 15.0:
-                errors.append(f"AI_TIMEOUT_SECONDS: must be between 1.0 and 15.0 (got {tval})")
-        except ValueError:
-            errors.append(f"AI_TIMEOUT_SECONDS: must be a finite float (got {raw_ai_timeout!r})")
+            if fval < min_f or fval > max_f:
+                errors.append(f"{fname}: must be between {min_f} and {max_f} (got {fval})")
+        except (ValueError, OverflowError):
+            errors.append(f"{fname}: must be a finite float (got {raw_f!r})")
 
     # 6. Strict boolean checks
-    for bname in ("AI_FILTER_ENABLED", "ROLLING_CACHE_ENABLED"):
+    for bname in ("AI_FILTER_ENABLED", "AI_CONSENT_CONFIRMED", "ROLLING_CACHE_ENABLED"):
         raw_b = _get(bname)
         if raw_b and raw_b.lower() not in _VALID_BOOL_VALUES:
             errors.append(f"{bname}: must be boolean true/false/1/0 (got {raw_b!r})")
 
-    # 7. URL format check
-    raw_ai_url = _get("AI_API_BASE_URL")
-    if raw_ai_url and not re.match(r"^https?://", raw_ai_url, re.I):
-        errors.append(f"AI_API_BASE_URL: must start with http:// or https:// (got {raw_ai_url!r})")
+    # 7. URL format checks
+    for uname in ("AI_API_BASE_URL", "AI_BACKUP_API_BASE_URL", "SUPPORT_GROUP_URL"):
+        raw_url = _get(uname)
+        if raw_url and not re.match(r"^https?://", raw_url, re.I):
+            errors.append(f"{uname}: must start with http:// or https:// (got {raw_url!r})")
 
     if errors:
         raise ValueError("Invalid configuration:\n- " + "\n- ".join(errors))
