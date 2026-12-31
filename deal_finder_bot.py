@@ -1772,11 +1772,25 @@ def _validate_ai_endpoint_url(url: str, *, allow_empty: bool = False) -> tuple[b
     except Exception:
         return False, 'malformed endpoint URL'
     scheme = (parsed.scheme or '').lower()
-    host = (parsed.hostname or '').lower()
+    host = (parsed.hostname or '').strip().lower().rstrip('.')
     if not host:
         return False, 'missing endpoint host'
-    if parsed.username or parsed.password:
+    if parsed.username is not None or parsed.password is not None or '@' in (parsed.netloc or ''):
         return False, 'credentials in endpoint URL are forbidden'
+    try:
+        port = parsed.port
+    except ValueError:
+        return False, 'invalid endpoint port'
+    if port is not None and not (1 <= port <= 65535):
+        return False, 'endpoint port out of range'
+    blocked_hosts = {
+        '0.0.0.0',
+        '169.254.169.254',
+        'metadata.google.internal',
+        'metadata',
+    }
+    if host in blocked_hosts or host.startswith('169.254.') or host.startswith('10.') or host.startswith('192.168.'):
+        return False, 'disallowed internal or metadata endpoint host'
     if scheme == 'https':
         return True, ''
     if scheme == 'http' and host in ('localhost', '127.0.0.1', '::1'):
@@ -1933,6 +1947,8 @@ _PLAN_VARIANT_TOKENS = {
     "family", "individual", "private", "shared", "student", "edu", "premium",
 }
 
+
+_AMBIGUOUS_DURATION_RE = re.compile(r"\b\d+\s*(?:-|to|–|—)\s*\d+\s*(?:d|day|days|w|wk|wks|m|mo|mos|month|months|y|yr|yrs|year|years)\b", re.I)
 
 def _extract_plan_durations(text: str) -> set[str]:
     low = (text or "").lower()
