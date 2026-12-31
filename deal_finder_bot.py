@@ -249,6 +249,7 @@ class Listing:
     relevance_score: int = 0
     ai_unverified: bool = False
     ai_service: Optional[str] = None
+    ai_status: str = "unreviewed"
 
 
 @dataclass(slots=True)
@@ -740,7 +741,12 @@ def is_buyer_message(text: str) -> bool:
 
 
 def has_seller_offer_signal(text: str, has_item_price: bool) -> bool:
-    """Requires positive weighted seller score; blocks casual banter & past-tense price chatter."""
+    """Requires positive weighted seller score AND an explicit seller/catalog signal (#11)."""
+    has_hard_wts = bool(HARD_WTS_RE.search(text))
+    has_soft_seller = any(pat.search(text) for pat in SOFT_SELLER_PATTERNS)
+    is_rate_list = _count_priced_lines(text) >= 3
+    if not (has_hard_wts or has_soft_seller or is_rate_list):
+        return False
     return score_offer(text, has_item_price=has_item_price) >= 20
 
 
@@ -1760,26 +1766,32 @@ def _sort_listings_by_price_and_plan(items: list, query: str = "") -> list:
         ),
     )
 
-def _apply_ai_fallback(head: list, tail: list, keep_ids: set) -> list:
-    kept = [item for i, item in enumerate(head) if i in keep_ids]
-    if kept:
-        return kept + tail
-    fallback = []
-    for item in head[:3]:
+def _mark_ai_status(items: list[Listing], status: str) -> list[Listing]:
+    for item in items:
         try:
-            item.ai_unverified = True
+            item.ai_status = status
+            item.ai_unverified = (status != "verified")
         except Exception:
             pass
-        fallback.append(item)
-    return fallback
+    return items
+
+
+def _apply_ai_fallback(head: list, tail: list, keep_ids: set) -> list:
+    """Separate AI outcomes (#3): drop rejected head items; mark kept=verified, tail=unreviewed."""
+    kept = [item for i, item in enumerate(head) if i in keep_ids]
+    _mark_ai_status(kept, "verified")
+    _mark_ai_status(tail, "unreviewed")
+    return kept + tail
 
 async def _ai_judge_listings(query: str, listings: list[Listing]) -> list[Listing]:
-    if not (AI_FILTER_ENABLED and AI_API_KEY and listings):
+    if not listings:
         return listings
+    if not (AI_FILTER_ENABLED and AI_API_KEY):
+        return _mark_ai_status(listings, "unavailable")
 
     targets = ai_monitor.get_targets()
     if not targets:
-        return listings
+        return _mark_ai_status(listings, "unavailable")
 
     ranked = _rank_listings_for_query(query, listings)
     head = ranked[:AI_MAX_CANDIDATES]
@@ -1838,13 +1850,7 @@ async def _ai_judge_listings(query: str, listings: list[Listing]) -> list[Listin
                             _it.ai_service = _meta["service"]
                         except Exception:
                             pass
-                    if _meta.get("price"):
-                        _pd, _pv = extract_price(_meta["price"])
-                        if _pd:
-                            _it.price_text = _pd
-                            _it.price_value = _pv
-                        elif not _it.price_text:
-                            _it.price_text = _meta["price"]
+                    # #2: Never allow AI to invent or overwrite item prices.
             return _apply_ai_fallback(head, tail, set(keep_ids.keys()))
 
         except urllib.error.HTTPError as exc:
@@ -2934,15 +2940,11 @@ def _extract_best_snippet(
     return combined
 
 def _format_card(index: int, item: Listing) -> str:
-    if not item.price_text and getattr(item, 'raw_text', None):
-        _p_disp, _p_val = extract_price(item.raw_text)
-        if _p_disp:
-            item.price_text = _p_disp
-            item.price_value = _p_val
     ai_svc = (getattr(item, 'ai_service', '') or '').strip()
-    smart_snippet = ai_svc or _extract_best_snippet(
+    matched_snip = (getattr(item, 'snippet', '') or '').strip()
+    smart_snippet = ai_svc or matched_snip or _extract_best_snippet(
         getattr(item, 'raw_text', '') or '',
-        getattr(item, 'snippet', '') or '',
+        matched_snip,
         preferred_price=item.price_text or '',
     )
     safe_name = html.escape(clean_snippet(item.seller_name, max_len=40))
@@ -2951,8 +2953,15 @@ def _format_card(index: int, item: Listing) -> str:
     price_badge = (
         f"{_e('price', '💰')} <b>{html.escape(item.price_text)}</b>"
         if item.price_text
-        else f"{_e('chat', '💬')} <i>DM for Price</i>"
+        else f"{_e('chat', '💬')} <i>Price not specified</i>"
     )
+
+    ai_status = getattr(item, 'ai_status', 'unreviewed')
+    status_suffix = ""
+    if ai_status == "unreviewed":
+        status_suffix = " • <i>Unreviewed</i>"
+    elif ai_status == "unavailable":
+        status_suffix = " • <i>AI unavailable</i>"
 
     contact = f"<a href='https://t.me/{safe_uname}'>@{safe_uname}</a>"
     uid_part = f" • <code>{item.seller_id}</code>" if item.seller_id > 0 else ""
@@ -2962,7 +2971,7 @@ def _format_card(index: int, item: Listing) -> str:
         f"<blockquote>"
         f"{_e('user', '👤')} {contact}{uid_part}\n"
         f"{_e('box', '📦')} {safe_snippet}\n"
-        f"{_e('clock', '🕒')} {_time_ago(item.posted_at)}"
+        f"{_e('clock', '🕒')} {_time_ago(item.posted_at)}{status_suffix}"
         f"</blockquote>"
     )
 
@@ -2971,12 +2980,6 @@ def format_results_page(session: SearchSession, page: int) -> tuple[str, InlineK
     total_pages = max(1, math.ceil(total / RESULTS_PER_PAGE))
     page = max(1, min(page, total_pages))
 
-    for _it in session.listings:
-        if not _it.price_text and getattr(_it, 'raw_text', None):
-            _pd, _pv = extract_price(_it.raw_text)
-            if _pd:
-                _it.price_text = _pd
-                _it.price_value = _pv
     session.listings = _sort_listings_by_price_and_plan(session.listings, session.query)
     start = (page - 1) * RESULTS_PER_PAGE
     chunk = session.listings[start : start + RESULTS_PER_PAGE]
